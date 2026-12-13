@@ -26,6 +26,7 @@ added is left alone. A file that is not a JSON object is refused, never
 overwritten; a changed one is backed up first to
 $XDG_STATE_HOME/agent-notify/backups/ (~/.local/state/agent-notify/backups/).
 """
+import copy
 import json
 import os
 from pathlib import Path
@@ -99,59 +100,75 @@ def ours(entry):
     return ours_command(entry.get('command')) if isinstance(entry, dict) else False
 
 
-def without_ours(groups):
-    """The same groups with our handlers taken out; a group left empty is dropped."""
+def without_ours(entries, *, flat=False):
+    """Keep foreign handlers and groups, including previously empty groups."""
     kept = []
-    for g in groups:
-        if isinstance(g, dict) and isinstance(g.get('hooks'), list):
-            rest = [h for h in g['hooks'] if not ours(h)]
-            if rest:
-                kept.append({**g, 'hooks': rest})
-            elif not g['hooks']:
-                kept.append(g)  # Someone else's empty group: not ours to tidy.
-        else:
-            kept.append(g)
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get('hooks'), list):
+            rest = [h for h in entry['hooks'] if not ours(h)]
+            if rest or not entry['hooks']:
+                kept.append({**entry, 'hooks': rest})
+        elif not (flat and ours(entry)):
+            kept.append(entry)
     return kept
 
 
-def merge_grouped(config, tool, events, remove):
-    hooks = config.setdefault('hooks', {})
+def merge_events(config, key, additions, remove, *, flat_events=()):
+    """Clean owned commands even on old events, then add only current wiring."""
+    hooks = config.get(key, {})
     if not isinstance(hooks, dict):
-        raise ValueError('"hooks" is not an object')
-    for event, (ours_event, matcher) in events.items():
-        groups = hooks.get(event, [])
-        if not isinstance(groups, list):
-            raise ValueError(f'"hooks.{event}" is not a list')
-        groups = without_ours(groups)
-        if not remove:
-            groups.append(group(tool, ours_event, matcher))
-        if groups:
-            hooks[event] = groups
+        raise ValueError(f'"{key}" is not an object')
+    had_events = bool(hooks)
+    for event, entries in list(hooks.items()):
+        if event in additions:
+            if not isinstance(entries, list):
+                raise ValueError(f'"{key}.{event}" is not a list')
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f'invalid handler in "{key}.{event}"')
+                if event in flat_events:
+                    if 'hooks' in entry:
+                        raise ValueError(f'unexpected matcher group in "{key}.{event}"')
+                elif not isinstance(entry.get('hooks'), list):
+                    raise ValueError(f'invalid matcher group in "{key}.{event}"')
+        if not isinstance(entries, list) or not entries:
+            continue
+        rest = without_ours(entries, flat=event in flat_events)
+        if rest:
+            hooks[event] = rest
         else:
-            hooks.pop(event, None)
-    if not hooks:
-        config.pop('hooks')
+            del hooks[event]
+    if not remove:
+        for event, entry in additions.items():
+            hooks.setdefault(event, []).append(entry)
+        config[key] = hooks
+    elif had_events and not hooks:
+        del config[key]
     return config
+
+
+def merge_grouped(config, tool, events, remove):
+    additions = {name: group(tool, event, matcher) for name, (event, matcher) in events.items()}
+    return merge_events(config, 'hooks', additions, remove)
 
 
 def merge_antigravity(config, remove):
-    config.pop(ANTIGRAVITY_NAME, None)
-    if not remove:
-        # Flat lists for loop events, matcher groups for tool events (agy's hooks docs).
-        config[ANTIGRAVITY_NAME] = {
-            'PreInvocation': [handler('antigravity', 'turn-start')],
-            'Stop': [handler('antigravity', 'turn-end')],
-            'PreToolUse': [group('antigravity', 'question', 'ask_question')]}
-    return config
+    # Flat lists for loop events, matcher groups for tool events.
+    additions = {'PreInvocation': handler('antigravity', 'turn-start'),
+                 'Stop': handler('antigravity', 'turn-end'),
+                 'PreToolUse': group('antigravity', 'question', 'ask_question')}
+    return merge_events(config, ANTIGRAVITY_NAME, additions, remove,
+                        flat_events=('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'))
 
 
 def json_edit(merge):
     """A text edit from a dict merge. No file and nothing to add stays no file."""
     def edit(text, remove):
-        config = merge(config_edit.json_object(text), remove)
-        if not config and not text.strip():
+        original = config_edit.json_object(text)
+        config = merge(copy.deepcopy(original), remove)
+        if config == original:
             return text, None
-        return json.dumps(config, indent=2) + '\n', None
+        return json.dumps(config, indent=2, allow_nan=False) + '\n', None
     return edit
 
 
@@ -164,15 +181,22 @@ def codex_notify(text, remove):
         return text, 'has its own notify command; left alone, so /review will not notify'
     lines, newline = config_edit.toml_lines(text)
     top = next(config_edit.toml_table_headers(lines), len(lines))
-    owned = set(config_edit.toml_statement_lines(
-        lines[:top], lambda line: SCRIPT_NAME in line and re.match(r'[ \t]*notify[ \t]*=', line),
-    ))
-    head = [line for index, line in enumerate(lines[:top]) if index not in owned]
+    head = lines[:top]
     tail = lines[top:]
+    if current is not None:
+        starts = list(config_edit.toml_statement_lines(head, lambda line: re.match(r'[ \t]*notify[ \t]*=', line)))
+        if len(starts) != 1:
+            raise ValueError('edit would change more than notify; edit it by hand')
+        start = starts[0]
+        end = config_edit.toml_assignment_end(head, start, {'notify': current})
+        del head[start:end]
     if not remove:
         if not tail and head and not head[-1].endswith('\n'):
             head[-1] += newline
-        head.append('notify = ' + json.dumps(CODEX_NOTIFY) + newline)
+        # TOML accepts Unicode scalars, but rejects JSON surrogate pairs and literal DEL.
+        argv = json.dumps(CODEX_NOTIFY, ensure_ascii=False).replace('\x7f', r'\u007f')
+        argv.encode('utf-8')  # Reject lone surrogates before writing.
+        head.append('notify = ' + argv + newline)
         expected['notify'] = CODEX_NOTIFY
     new = ''.join(head + tail)
     if tomllib.loads(new) != expected:
@@ -180,7 +204,7 @@ def codex_notify(text, remove):
     return new, None
 
 
-def targets(home):
+def targets(home, remove=False):
     default = home / '.claude'  # Grok scans only this one; CLAUDE_CONFIG_DIR is Claude's.
     claude = Path(os.environ.get('CLAUDE_CONFIG_DIR') or default)
     codex = Path(os.environ.get('CODEX_HOME') or home / '.codex')
@@ -191,12 +215,14 @@ def targets(home):
     if not has_claude:
         claude = default
     edit = json_edit(lambda c, r: merge_grouped(c, 'claude', CLAUDE, r))
-    grok = [('grok', default / 'settings.json', True, edit)] if (
-        has_claude and has_grok and claude.resolve() != default.resolve()) else []
-    return [('claude', claude / 'settings.json', has_claude or has_grok, edit), *grok,
+    settings = claude / 'settings.json'
+    shared = default / 'settings.json'
+    visit_shared = has_grok or (remove and shared.is_file())
+    grok = [('grok', shared, True, edit)] if visit_shared and settings.resolve() != shared.resolve() else []
+    return [('claude', settings, has_claude or visit_shared, edit), *grok,
             ('codex', codex / 'hooks.json', has_codex, json_edit(lambda c, r: merge_grouped(c, 'codex', CODEX, r))),
             ('codex-review', codex / 'config.toml', has_codex, codex_notify),
-            ('antigravity', gemini / 'hooks.json', gemini.is_dir(), json_edit(merge_antigravity))]
+            ('antigravity', gemini / 'hooks.json', gemini.is_dir() or shutil.which('agy'), json_edit(merge_antigravity))]
 
 
 def main(argv):
@@ -208,7 +234,7 @@ def main(argv):
         print(f'install-hooks: {SCRIPT} is missing', file=sys.stderr)
         return 1
     failed = False
-    for name, path, present, edit in targets(Path.home()):
+    for name, path, present, edit in targets(Path.home(), remove):
         if not present:
             print(f'  notify: {name} skipped (not installed)')
             continue

@@ -98,10 +98,10 @@ class Notifier(Home):
     def settle(self, cases, seconds=1.0):
         """Holds one permission wait per (tool, event, payload, appended lines), its
         transcript gaining those lines while held; what each sent once all are over."""
-        for n, (tool, event, payload, appended) in enumerate(cases):
+        for n, (tool, event, payload, before, appended) in enumerate(cases):
             transcript = self.home / f'{n}.jsonl'
             # A result from before the wait: it must not count.
-            transcript.write_text(json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result'}]}}) + '\n')
+            transcript.write_text(''.join(json.dumps(line) + '\n' for line in before))
             # Returns once the transcript is measured: the wait goes on detached.
             self.hook(tool, event, {**payload, 'session_id': str(n), 'cwd': f'/w/case{n}', 'transcript_path': str(transcript)},
                       AGENT_NOTIFY_SETTLE_SECONDS=str(seconds))
@@ -122,19 +122,48 @@ class Notifier(Home):
                  {'type': 'event_msg', 'payload': {'type': 'token_count'}},
                  {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {'type': 'Reasoning'}}},
                  {'type': 'user', 'message': {'content': 'a queued prompt'}}]
-        resolving = [(claude, {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'is_error': True}]}}),
-                     (claude, {'type': 'system', 'subtype': 'turn_duration'}),
-                     (codex, {'type': 'response_item', 'payload': {'type': 'custom_tool_call_output'}}),
-                     (codex, {'type': 'event_msg', 'payload': {'type': 'item_completed',
-                                                               'item': {'type': 'CommandExecution'}}}),
-                     (codex, {'type': 'event_msg', 'payload': {'type': 'turn_aborted'}})]
-        sent = self.settle([(*claude, noise), (*codex, noise)] + [(*case, noise + [line]) for case, line in resolving])
-        for argvs in sent[:2]:
-            [argv] = argvs
-            self.assertEqual(self.option(argv, '--priority'), 'high')
-        for (case, line), argvs in zip(resolving, sent[2:]):
-            with self.subTest(line):
-                self.assertEqual(argvs, [])
+        def call(tool, key, closed=False):
+            if tool == 'claude':
+                part = ({'type': 'tool_result', 'tool_use_id': key, 'is_error': True} if closed
+                        else {'type': 'tool_use', 'id': key})
+                return {'type': 'user' if closed else 'assistant', 'message': {'content': [part]}}
+            return {'type': 'response_item', 'payload': {
+                'type': 'custom_tool_call_output' if closed else 'custom_tool_call', 'call_id': key}}
+
+        cases, expected = [], []
+        for tool, event, payload in (claude, codex):
+            a, b = call(tool, 'A'), call(tool, 'B')
+            done_a, done_b = call(tool, 'A', True), call(tool, 'B', True)
+            end = ({'type': 'system', 'subtype': 'turn_duration'} if tool == 'claude' else
+                   {'type': 'event_msg', 'payload': {'type': 'turn_aborted'}})
+            field = 'tool_use_id' if tool == 'claude' else 'call_id'
+            clipped = {'type': 'attachment', 'padding': '.' * (1024 * 1024)}
+            for label, before, after, extra, count in [
+                ('noise', [b, done_b, a], [], {}, 1),
+                ('serial', [b, end, a], [done_a, b], {}, 0),
+                ('parallel', [a, b], [done_b], {}, 1),
+                ('both resolved', [a, b], [done_b, done_a], {}, 0),
+                ('other id', [], [done_b], {field: 'A'}, 1),
+                ('matching id', [a, b], [done_a], {field: 'A'}, 0),
+                ('missing opener', [], [done_b], {}, 1),
+                ('late opener', [b], [a, done_b], {}, 1),
+                ('clipped prefix', [a, clipped, b], [done_b], {}, 1),
+                ('complete after boundary', [clipped, end, a], [done_a], {}, 0),
+                ('stale end', [a], [dict(end, turn_id='old')], {'turn_id': 'current'}, 1),
+                ('turn ended', [], [end], {}, 0),
+            ]:
+                cases.append((tool, event, {**payload, **extra}, before, noise + after))
+                expected.append((tool, label, count))
+        cases.append((*codex[:2], {**codex[2], 'turn_id': 'current', 'call_id': 'A'}, [a], [
+            {'type': 'event_msg', 'payload': {'type': 'item_completed',
+                                              'item': {'type': 'CommandExecution', 'id': 'A'}}},
+            {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'old'}}]))
+        expected.append(('codex', 'unrelated item and turn', 1))
+        for (tool, label, count), argvs in zip(expected, self.settle(cases), strict=True):
+            with self.subTest(tool=tool, label=label):
+                self.assertEqual(len(argvs), count)
+                if count:
+                    self.assertEqual(self.option(argvs[0], '--priority'), 'high')
 
     def test_grok_permission_is_not_held(self):
         # Grok's transcript ({role, message} lines, grok 2.0.13) has no tool results, and
@@ -603,6 +632,17 @@ class Notifier(Home):
         result = self.hook('antigravity', 'turn-end', 'not json')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout), {})
+        for data in ('not json', '', {}, {'toolName': 'ask_question'}, {'toolCall': {'name': None}},
+                     {'toolCall': {'name': 'ask_question'}, 'tool_name': 'run_command'}):
+            with self.subTest(data=data):
+                result = self.hook('antigravity', 'question', data, AGENT_NOTIFY='0')
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout), {})
+                self.assertEqual(result.stderr, 'agent-notify: cannot identify Antigravity question tool\n')
+        question = {'toolCall': {'name': 'ask_question'}}
+        for event, reply in [('turn-end', {}), ('question', {'decision': 'allow'})]:
+            result = self.hook('antigravity', event, question, AGENT_NOTIFY='0')
+            self.assertEqual(json.loads(result.stdout), reply)
 
     def test_antigravity_cancel_is_quiet_error_is_loud(self):
         self.hook('antigravity', 'turn-end', {'conversationId': 'c', 'terminationReason': 'USER_CANCELED'})
@@ -840,6 +880,39 @@ class Installer(Home):
         self.install('--remove').check_returncode()
         self.assertEqual([json.loads(path.read_text()) for path in wired], [{}, {}])
 
+    def test_removal_after_grok_disappears(self):
+        custom = self.home / 'custom'
+        self.env['CLAUDE_CONFIG_DIR'] = str(custom)
+        for standalone in (True, False):
+            with self.subTest(standalone=standalone):
+                if not standalone:
+                    custom.mkdir()
+                grok = self.home / '.grok'
+                grok.mkdir(exist_ok=True)
+                self.install().check_returncode()
+                self.assertIn('agent-notify.py', self.claude.read_text())
+                grok.rmdir()
+                self.install('--remove').check_returncode()
+                self.assertEqual(json.loads(self.claude.read_text()), {})
+                if not standalone:
+                    self.assertEqual(json.loads((custom / 'settings.json').read_text()), {})
+        self.claude.write_text('{"model":"opus"}')
+        before = self.backed_up()
+        self.install('--remove').check_returncode()
+        self.assertEqual(self.claude.read_text(), '{"model":"opus"}')
+        self.assertEqual(self.backed_up(), before)
+
+    def test_first_install_with_only_agy_on_path(self):
+        self.antigravity.parent.rmdir()
+        self.stub('agy')
+        self.install('--remove').check_returncode()
+        self.assertFalse(self.antigravity.parent.exists())
+        self.install().check_returncode()
+        self.assertIn('agent-notify', json.loads(self.antigravity.read_text()))
+        self.assertEqual(self.antigravity.stat().st_mode & 0o777, 0o600)
+        self.install('--remove').check_returncode()
+        self.assertEqual(json.loads(self.antigravity.read_text()), {})
+
     def test_generated_command_actually_notifies(self):
         """Verify the generator, not just its output: run what it wrote."""
         self.stub('termux-notification')
@@ -886,6 +959,46 @@ class Installer(Home):
         self.assertEqual(json.loads(self.antigravity.read_text()), {'mine': {'Stop': [{'command': 'x'}]}})
         self.assertEqual(json.loads(self.codex.read_text()), {})
 
+    def test_antigravity_mixed_handlers_survive_install_move_and_remove(self):
+        other = {'type': 'command', 'command': 'keep-me'}
+        group = {'matcher': 'ask_question', 'hooks': [other], 'extra': True}
+        foreign = {'Stop': [other], 'PreToolUse': [group, {'hooks': []}], 'SessionStart': [other],
+                   'PostInvocation': [], 'metadata': 'keep'}
+        old = {'command': 'python3 -I /old/agent-notify.py antigravity turn-end'}
+        mixed = {**foreign, 'Stop': [old, other], 'SessionStart': [other, old],
+                 'PreToolUse': [{**group, 'hooks': [old, other]}, {'hooks': []}]}
+        self.antigravity.write_text(json.dumps({'agent-notify': mixed, 'other': {'Stop': [old]}}))
+        self.install().check_returncode()
+        first = self.antigravity.read_text()
+        installed = json.loads(first)['agent-notify']
+        self.assertEqual(installed['Stop'][0], other)
+        self.assertEqual(installed['PreToolUse'][0], group)
+        self.assertNotIn('/old/', json.dumps(installed))
+        self.install().check_returncode()
+        self.assertEqual(self.antigravity.read_text(), first)
+        self.install('--remove').check_returncode()
+        self.assertEqual(json.loads(self.antigravity.read_text()), {'agent-notify': foreign, 'other': {'Stop': [old]}})
+        for bad in (42, {'Stop': {}}, {'PreToolUse': [{'hooks': 'invalid'}]}):
+            original = json.dumps({'agent-notify': bad})
+            self.antigravity.write_text(original)
+            for args in ([], ['--remove']):
+                self.assertEqual(self.install(*args).returncode, 1)
+                self.assertEqual(self.antigravity.read_text(), original)
+
+    def test_extra_grouped_events_clean_only_owned_commands(self):
+        foreign = {'command': 'keep'}
+        for args in ([], ['--remove']):
+            for file, tool in [(self.claude, 'claude'), (self.codex, 'codex')]:
+                ours = {'command': f'python3 /old/agent-notify.py {tool} permission'}
+                file.write_text(json.dumps({'hooks': {'PostToolUse': [{'hooks': [ours, foreign]}],
+                                                      'Other': [{'hooks': [ours]}], 'Empty': []}}))
+            self.install(*args).check_returncode()
+            for file in (self.claude, self.codex):
+                hooks = json.loads(file.read_text())['hooks']
+                self.assertEqual(hooks['PostToolUse'], [{'hooks': [foreign]}])
+                self.assertEqual(hooks['Empty'], [])
+                self.assertNotIn('Other', hooks)
+
     def test_unreadable_config_is_refused_and_untouched(self):
         self.claude.write_text('{"hooks": ')
         self.codex.write_text('[1, 2]')
@@ -896,6 +1009,17 @@ class Installer(Home):
         self.assertEqual(self.claude.read_text(), '{"hooks": ')
         self.assertEqual(self.codex.read_text(), '[1, 2]')
         self.assertIn('agent-notify', json.loads(self.antigravity.read_text()))  # The healthy one still installs.
+        for constant in ('NaN', 'Infinity', '-Infinity'):
+            original = '{"nested": [' + constant + ']}'
+            self.claude.write_text(original)
+            for args in ([], ['--remove']):
+                with self.subTest(constant=constant, args=args):
+                    result = self.install(*args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('claude NOT wired', result.stderr)
+                    self.assertEqual(self.claude.read_text(), original)
+                    self.assertFalse(self.backed_up('notify-claude-*'))
+                    self.assertEqual('agent-notify' in json.loads(self.antigravity.read_text()), not args)
 
     def test_codex_notify_goes_above_the_first_table_and_comments_survive(self):
         original = '# my settings\nmodel = "gpt"\n\n[tui]  # the TUI\nscreen = true\n'
@@ -952,6 +1076,33 @@ class Installer(Home):
                 self.assertEqual(self.codex_config.read_bytes(), content.encode())
                 self.assertEqual(self.install('--remove').returncode, 0)
                 self.assertEqual(self.codex_config.read_bytes(), original.encode())
+
+    def test_multiline_codex_notify_replaced_and_removed(self):
+        header = b'# user settings\r\n'
+        assignment = (b'notify = [\r\n  "python3", "-I", # ]\r\n\r\n'
+                      b'  "/old/agent-notify.py", "codex", "turn-complete",\r\n]\r\n')
+        footer = b'# model\r\nmodel = "test"\r\n[tui]\r\nscreen = true'
+        for args in ([], ['--remove']):
+            self.codex_config.write_bytes(header + assignment + footer)
+            self.install(*args).check_returncode()
+            if not args:
+                updated = self.codex_config.read_bytes()
+                self.assertEqual(tomllib.loads(updated.decode())['notify'][2], str(self.script))
+                self.assertNotIn(b'/old/', updated)
+                self.assertNotIn(b'\n', updated.replace(b'\r\n', b''))
+                self.install('--remove').check_returncode()
+            self.assertEqual(self.codex_config.read_bytes(), header + footer)
+
+    def test_codex_notify_unicode_checkout(self):
+        repo = self.installer.parent.rename(self.home / 'repo-📱-\x7f')
+        self.installer = repo / 'install-hooks.py'
+        self.install().check_returncode()
+        first = self.codex_config.read_text()
+        self.assertEqual(tomllib.loads(first)['notify'][2], str(repo / 'agent-notify.py'))
+        self.install().check_returncode()
+        self.assertEqual(self.codex_config.read_text(), first)
+        self.install('--remove').check_returncode()
+        self.assertEqual(self.codex_config.read_text(), '')
 
     def test_codex_edit_that_would_change_other_values_is_refused(self):
         # Ours by value, but a quoted key the line scan cannot own: refused, not doubled.

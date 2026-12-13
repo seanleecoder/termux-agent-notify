@@ -40,7 +40,7 @@ from the prompt's timer, and the Stop that ends the run reports it "in total".
 A permission wait is held for AGENT_NOTIFY_SETTLE_SECONDS (default 20) first:
 both harnesses fire it before their own approver (Claude's auto-mode classifier,
 Codex's auto_review) has decided, so most waits end without you. It is sent only
-if the transcript shows no tool result and no end of turn by then. Grok's waits
+if the transcript cannot confirm resolution or the end of the turn. Grok's waits
 are sent at once: Grok raises permission_prompt only once a permission UI is
 waiting, and its transcript has no tool results to settle on (see
 docs/harnesses.md).
@@ -63,8 +63,8 @@ ID_PREFIX = 'agent-notify-'
 NOTIFY_TIMEOUT = 5
 SNIPPET = 140
 SETTLE_SECONDS = 20
-# Codex code mode runs many commands in one cell; each is an item when it ends.
-CODEX_ITEMS = ('CommandExecution', 'FileChange')
+# Bound the transcript bytes examined on each side of a permission event.
+TRANSCRIPT_WINDOW = 1024 * 1024
 
 
 def fields(tool, data):
@@ -183,37 +183,91 @@ def obj(value):
     return value if isinstance(value, dict) else {}
 
 
-def moved_on(tool, entry):
-    """True when a transcript line records a tool's result or the end of a turn.
-    Hook runs and settings are logged too, so a growing file alone proves nothing."""
+def call_events(tool, entry, turn):
+    """Yield turn boundaries and paired call IDs. A Codex command item can
+    finish while another command in the same code-mode call awaits approval."""
     tag = entry.get('type')
+    payload = obj(entry.get('payload'))
+    other = payload.get('turn_id') or entry.get('turn_id')
+    if turn and other and turn != other:
+        return
     if tool == 'codex':
-        payload = obj(entry.get('payload'))
-        kind = payload.get('type') or ''
-        if tag == 'response_item':
-            return kind.endswith('_call_output')
-        return tag == 'event_msg' and (kind in ('task_complete', 'turn_aborted') or (
-            kind == 'item_completed' and obj(payload.get('item')).get('type') in CODEX_ITEMS))
-    if tag == 'system':
-        return entry.get('subtype') == 'turn_duration'
-    content = obj(entry.get('message')).get('content') if tag == 'user' else None
-    return isinstance(content, list) and any(obj(part).get('type') == 'tool_result' for part in content)
+        kind = text(payload.get('type'))
+        if tag == 'event_msg' and kind in ('task_complete', 'turn_aborted'):
+            yield 'end', ''
+        elif tag == 'event_msg' and kind == 'task_started':
+            yield 'start', ''
+        elif tag == 'response_item' and kind.endswith('_call'):
+            yield 'open', text(payload.get('call_id'))
+        elif tag == 'response_item' and kind.endswith('_call_output'):
+            yield 'close', text(payload.get('call_id'))
+    elif tag == 'system' and entry.get('subtype') == 'turn_duration':
+        yield 'end', ''
+    elif tag in ('assistant', 'user'):
+        content = obj(entry.get('message')).get('content')
+        for part in content if isinstance(content, list) else ():
+            if tag == 'assistant' and obj(part).get('type') == 'tool_use':
+                yield 'open', text(part.get('id'))
+            elif tag == 'user' and obj(part).get('type') == 'tool_result':
+                yield 'close', text(part.get('tool_use_id'))
 
 
-def resolved(tool, path, offset):
-    """Whether anything after offset shows the session moved on. Unreadable is no."""
+def transcript_events(tool, block, turn):
+    for line in block.splitlines():
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            yield 'unknown', ''
+            continue
+        if isinstance(entry, dict):
+            yield from call_events(tool, entry, turn)
+        else:
+            yield 'unknown', ''
+
+
+def pending_calls(tool, before, turn, complete):
+    """A clipped window only becomes reliable after a turn boundary."""
+    pending = set()
+    for kind, key in transcript_events(tool, before, turn):
+        if kind in ('start', 'end'):
+            pending.clear()
+            complete = True
+        elif not key:
+            complete = False
+        elif kind == 'open':
+            pending.add(key)
+        else:
+            pending.discard(key)
+    return pending if complete else set()
+
+
+def resolved(tool, path, offset, data):
+    """Without a request ID, all calls open at the wait must finish. Missing
+    evidence can cost an extra alert, but must not silence an unanswered wait."""
+    target = text(data.get('call_id' if tool == 'codex' else 'tool_use_id'))
+    turn = data.get('turn_id')
+    start = max(0, offset - TRANSCRIPT_WINDOW)
     try:
         with open(path, 'rb') as transcript:
-            transcript.seek(offset)
-            for line in transcript:
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue  # The tail of a line written as we looked, or one being written.
-                if isinstance(entry, dict) and moved_on(tool, entry):
-                    return True
+            transcript.seek(offset if target else start)
+            before = b'' if target else transcript.read(offset - start)
+            after = transcript.read(TRANSCRIPT_WINDOW)
     except OSError:
-        pass
+        return False
+    if start and not target:
+        # The first partial line could itself look like a boundary.
+        before = before.partition(b'\n')[2]
+    pending = {target} if target else pending_calls(tool, before, turn, start == 0)
+    for kind, key in transcript_events(tool, after, turn):
+        if kind == 'end':
+            return True
+        if not target and kind in ('open', 'unknown', 'start'):
+            # An opener may have been flushed late. We cannot identify the wait.
+            pending.clear()
+        if kind == 'close' and key in pending:
+            pending.remove(key)
+            if not pending:
+                return True
     return False
 
 
@@ -228,7 +282,7 @@ def resolved_while_held(tool, data):
         return False
     detach()
     time.sleep(max(0.0, env_seconds('AGENT_NOTIFY_SETTLE_SECONDS', SETTLE_SECONDS)))
-    return resolved(tool, path, offset)
+    return resolved(tool, path, offset, data)
 
 
 def text(value):
@@ -386,11 +440,18 @@ def bounded(command):
         on_cleanup_error=lambda error: print('agent-notify: process cleanup failed', file=sys.stderr))
 
 
-def antigravity_reply(data):
+def antigravity_reply(event, data):
     """Antigravity reads PreToolUse stdout as a decision, and an empty one DENIES
     ask_question (seen live, agy 1.3.4) while letting other tools through. Allow
     only that tool: a question has no permission to grant, anything else does."""
-    return {'decision': 'allow'} if fields('antigravity', data)[2] == 'ask_question' else {}
+    if event != 'question':
+        return {}
+    name = obj(data.get('toolCall')).get('name')
+    aliases = (data.get('tool_name'), data.get('toolName'), obj(data.get('tool')).get('name'))
+    if not text(name) or any(alias and alias != name for alias in aliases):
+        print('agent-notify: cannot identify Antigravity question tool', file=sys.stderr)
+        return {}
+    return {'decision': 'allow'} if name == 'ask_question' else {}
 
 
 def main(argv, data):
@@ -500,5 +561,6 @@ if __name__ == '__main__':
     except Exception as error:  # A notifier bug must not fail the agent's turn.
         print(f'agent-notify: {type(error).__name__}: {error}', file=sys.stderr)
     if len(sys.argv) > 1 and sys.argv[1] == 'antigravity':
-        print(json.dumps(antigravity_reply(payload)))
+        event = sys.argv[2] if len(sys.argv) > 2 else ''
+        print(json.dumps(antigravity_reply(event, payload)))
     sys.exit(0)

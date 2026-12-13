@@ -4,6 +4,21 @@ What agent-notify relies on in each tool, and what was seen live. The versions
 are the ones observed; later releases may differ. Reports of drift are welcome
 (see CONTRIBUTING.md).
 
+## Permission waits in Claude Code and Codex
+
+The hook notes the transcript size before detaching. After the hold it reads
+up to 1 MiB on either side of that offset, in memory. An applicable turn end
+or abort settles the wait. An explicitly different turn does not.
+
+With a call ID, only a matching result settles the call. Otherwise the hook
+reconstructs the calls open at the offset from the beginning of the file or
+the last turn boundary. All must finish before the alert is dropped. A
+missing opener, a clipped history without a boundary, or a new call that
+appears before the pending calls finish leaves the wait uncertain. The hook
+then sends the alert unless it sees the turn end. This can produce extra
+alerts, especially for large transcripts. The tests simulate parallel
+results, delayed writes and incomplete transcripts.
+
 ## Claude Code
 
 - Hooks: `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification`
@@ -15,10 +30,11 @@ are the ones observed; later releases may differ. Reports of drift are welcome
   (2.1.346 does).
 - A `Stop` with `background_tasks` in flight is a pause, not an end (payload
   verified live, 2.1.302). `/simplify`'s reviewers are such tasks.
-- `permission_prompt` fires before auto mode's classifier has decided, so it
-  also fires for calls that needed nobody. The notifier holds it 20 seconds and
-  drops it when the transcript gains a tool result or a `turn_duration` line.
-  Hook runs and settings are logged too, so file growth alone means nothing.
+- A `permission_prompt` can arrive while auto mode is deciding. In isolated
+  manual permission trials with Claude Code 2.1.346, the notification had no
+  call ID. The transcript already showed one open `tool_use` in the serial
+  trial and two in the parallel trial. The corresponding `tool_result`
+  entries matched by `tool_use_id`. A `turn_duration` line ends the turn.
 - `idle_prompt` is not wired: it fires a minute after every finished turn,
   which the "finished" notification already covered.
 
@@ -31,9 +47,13 @@ are the ones observed; later releases may differ. Reports of drift are welcome
 - **New or changed hooks don't run until you approve them in the TUI**
   ("hooks need review").
 - `PermissionRequest` runs before the `auto_review` reviewer (0.163.0), so it
-  fires for calls nobody is asked about. The notifier holds it and checks the
-  rollout for `*_call_output`, `item_completed` of a command or file change,
-  `task_complete` or `turn_aborted`.
+  fires for calls nobody is asked about. The hook pairs `*_call` with
+  `*_call_output` by `call_id` and checks for `task_complete` or `turn_aborted`.
+  In a Codex 0.177.3 automatic review trial, two parallel commands produced
+  separate item completions within a single `custom_tool_call`. Only one
+  matching output followed. An individual `item_completed` cannot settle
+  that wait. The trial captured the final rollout but did not establish
+  when the opener was written relative to `PermissionRequest`.
 - **`/review` runs no `Stop` hook.** It runs as an internal child thread, for
   which the hook runtime returns early (0.162.1). `UserPromptSubmit` still
   fires, with the parent's `session_id` and the review's `turn_id`.
@@ -59,6 +79,13 @@ are the ones observed; later releases may differ. Reports of drift are welcome
 - **A `PreToolUse` hook that replies `{}` denies `ask_question`**, but lets
   other tools through (verified live, 1.3.4). The hook replies
   `{"decision": "allow"}` for that tool only, and `{}` for everything else.
+- On the question hook, unreadable or conflicting tool names produce a
+  fixed diagnostic on stderr and `{}` on stdout. This may deny the question.
+  In an isolated agy 1.5.30 trial, `force_ask` prompted for permission on
+  both a question and a file read. After one-time approval of the question,
+  the typed response was queued as a message. The trial could not confirm
+  that the question completed, so the hook leaves unidentified tools
+  unapproved.
 - `PreInvocation` runs on every model call; a turn's first call has
   `invocationNum: 0`. `Stop` carries `terminationReason` (`NO_TOOL_CALL`,
   `ERROR`, `USER_CANCELED`, …).

@@ -15,9 +15,14 @@ import sys
 import tempfile
 import time
 
+
+def _invalid_constant(token):
+    raise ValueError(f'invalid JSON constant: {token}')
+
+
 def json_object(text):
     """The JSON object in text, {} for an empty file; anything else is a ValueError."""
-    config = json.loads(text) if text.strip() else {}  # A parse error is reported by the caller.
+    config = json.loads(text, parse_constant=_invalid_constant) if text.strip() else {}
     if not isinstance(config, dict):
         raise ValueError('not a JSON object')
     return config
@@ -36,7 +41,7 @@ def read(path):
     """Read an optional config file, preserving physical newlines in TOML."""
     if not path.exists():
         return ''
-    with path.open(newline='' if path.suffix == '.toml' else None) as handle:
+    with path.open(encoding='utf-8', newline='' if path.suffix == '.toml' else None) as handle:
         return handle.read()
 
 
@@ -67,6 +72,20 @@ def toml_table_headers(lines):
     return toml_statement_lines(lines, lambda line: line.lstrip(' \t').startswith('['))
 
 
+def toml_assignment_end(lines, start, expected):
+    """Exclusive end of one verified assignment, including any continuation lines."""
+    parser = toml()
+    for end in range(start + 1, len(lines) + 1):
+        try:
+            assignment = parser.loads(''.join(lines[start:end]))
+        except parser.TOMLDecodeError:
+            continue
+        if assignment == expected:
+            return end
+        break
+    raise ValueError('cannot identify the complete TOML assignment')
+
+
 def write(path, old, new, backups, label):
     """True when the file changed. Atomic, backed up to backups/<label>-<time>-<pid>,
     mode preserved (0600 for a new file). The backups directory is created with
@@ -85,7 +104,7 @@ def write(path, old, new, backups, label):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + '.')
     try:
-        with os.fdopen(fd, 'w') as handle:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(new)
         os.chmod(tmp, mode)
         os.replace(tmp, path)

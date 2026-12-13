@@ -46,7 +46,8 @@ may copy them to a paired watch or keep them in notification history.
   Allow notifications for Termux:API.
 - `pkg install python termux-api git`. Python 3.11 or later.
 - Any of `claude`, `codex`, `agy`, `grok`. Each is optional; a tool the
-  installer does not find is skipped.
+  installer does not find is skipped. Setup detects `agy` on `PATH` even
+  before its first launch.
 - For a tap to open Termux: Android's **Display over other apps** permission
   for Termux (Settings → Apps → Termux). Without it the tap does nothing, and
   no error says so.
@@ -77,10 +78,12 @@ The installer edits only user-level files, and only its own entries:
 - A file that is not valid JSON or TOML is refused, never overwritten. A file
   it changes is backed up first to `$XDG_STATE_HOME/agent-notify/backups/`
   (default `~/.local/state/agent-notify/backups/`, mode 0700).
-- `install-hooks.py --remove` takes the hooks out again.
+- `install-hooks.py --remove` takes the hooks out again. It checks both the
+  configured and default Claude settings files even after Grok is uninstalled.
 - Codex: the installer sets the top-level `notify` in `config.toml` only where
   you have none. A `notify` of your own is left alone, and then `/review` does
-  not notify.
+  not notify. The installer can update its own command even if a TOML
+  formatter wraps the array across lines.
 - Grok Build runs the hooks in `~/.claude/settings.json` (its
   `[compat.claude] hooks`, on by default), so the installer wires that file even
   without Claude, when it finds `~/.grok` or `grok` on PATH. When Claude's
@@ -97,18 +100,21 @@ The installer edits only user-level files, and only its own entries:
 - A turn that ends with background work in flight (Claude's background tasks,
   Grok's background tasks or one-shot scheduled wake) stays quiet. The turn
   that ends with nothing left reports the whole run ("after 2h00m in total").
-- A **permission** wait from Claude or Codex is held 20 seconds first. It is
-  dropped if by then the transcript shows a tool result or the end of the turn:
-  both tools raise the event before their own automatic approver decides, so
-  most waits end without you. Grok's is sent at once; see
-  [docs/harnesses.md](docs/harnesses.md).
+- A **permission** wait from Claude or Codex is held for 20 seconds while
+  automatic approval runs. The alert is dropped if the turn ends or the
+  transcript confirms the waiting call finished. When the hook has no call
+  ID, all calls open at the start of the wait must finish. Incomplete
+  transcripts can mean an extra alert. Grok's waits are sent at once.
+  See [docs/harnesses.md](docs/harnesses.md).
 - Each session has one notification: "finished" replaces that session's
   "needs you".
 - Tapping a notification opens Termux. Termux cannot be told which session to
   show, so run the agent inside tmux to land on it: the tap switches tmux to the
   agent's pane first.
 - A hook never fails the agent's turn: every error exits 0, and Antigravity
-  always gets the JSON reply it requires. A stuck `termux-notification` is
+  always gets a JSON reply. If Antigravity sends a question without a
+  recognizable tool name, the hook cannot safely allow it and the question
+  may be denied. A stuck `termux-notification` is
   killed after 5 seconds, with its process group.
 
 ## Configuration
