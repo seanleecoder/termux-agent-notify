@@ -152,6 +152,12 @@ python3 -B -m unittest discover -s tests
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## See also
+
+[termux-ai-usages](https://github.com/seanleecoder/termux-ai-usages) shows the
+same four CLIs' plan usage in one ongoing notification, with matching status
+lines. The two are independent: install either or both, in any order.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
