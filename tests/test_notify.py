@@ -1,0 +1,1093 @@
+"""Agent notifications: the hook script and the installer that wires it.
+
+Every "stays quiet" case has a sibling that must notify, so a notifier that never
+sends anything cannot pass.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTIFY = ROOT / 'agent-notify.py'
+INSTALL = ROOT / 'install-hooks.py'
+RECORDER = "import json, os, sys\nwith open(os.environ['NOTIFY_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+
+
+def review_json(findings=(), correctness='patch is correct'):
+    """A Codex review's last message, as 0.162.1 sent it (captured live)."""
+    return json.dumps({'findings': list(findings), 'overall_correctness': correctness,
+                       'overall_explanation': 'x', 'overall_confidence_score': 0.8}, indent=2)
+
+
+def notify_argv(payload):
+    """Codex's legacy notify: the JSON payload is the last argument."""
+    return [sys.executable, '-I', str(NOTIFY), 'codex', 'turn-complete', json.dumps(payload)]
+
+
+def alive(pid):
+    """A zombie counts as gone: it has stopped, only nobody has reaped it yet."""
+    state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith('Z')
+
+
+class Home(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.bin = self.home / 'bin'
+        self.bin.mkdir()
+        self.log = self.home / 'notifications.jsonl'
+        # Only the stub bin: a real termux-notification or claude must never be reached.
+        self.env = {'HOME': str(self.home), 'PATH': str(self.bin), 'NOTIFY_LOG': str(self.log)}
+
+    def stub(self, name, code=RECORDER):
+        path = self.bin / name
+        path.write_text(f'#!{sys.executable}\n' + code)
+        path.chmod(0o755)
+
+    def sent(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+
+class Notifier(Home):
+    def setUp(self):
+        super().setUp()
+        self.stub('termux-notification')
+
+    def hook(self, tool, event, payload, **env):
+        stdin = payload if isinstance(payload, str) else json.dumps(payload)
+        return subprocess.run([sys.executable, '-I', str(NOTIFY), tool, event], input=stdin,
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=20)
+
+    def codex_notify(self, payload, **env):
+        """Codex's legacy notify: JSON as the last argument, stdin closed."""
+        return subprocess.run(notify_argv(payload), stdin=subprocess.DEVNULL, env={**self.env, 'AGENT_NOTIFY_DETACH': '0', **env},
+                              capture_output=True, text=True, timeout=20)
+
+    def option(self, argv, name):
+        return argv[argv.index(name) + 1]
+
+    def age_marker(self, seconds):
+        markers = list((self.home / '.local/state/agent-notify').glob('*.start'))
+        self.assertEqual(len(markers), 1)
+        markers[0].write_text(str(time.time() - seconds))
+
+    def test_permission_prompt_notifies_with_high_priority(self):
+        result = self.hook('claude', 'notice', {'session_id': 's1', 'cwd': '/src/my-project',
+                                                   'hook_event_name': 'Notification',
+                                                   'message': 'Claude needs your permission to use Bash'})
+        self.assertEqual(result.returncode, 0)
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Claude needs you · my-project')
+        self.assertEqual(self.option(argv, '--content'), 'Claude needs your permission to use Bash')
+        self.assertEqual(self.option(argv, '--priority'), 'high')
+        self.assertEqual(self.option(argv, '--group'), 'agent-claude')
+
+    def settle(self, cases, seconds=1.0):
+        """Holds one permission wait per (tool, event, payload, appended lines), its
+        transcript gaining those lines while held; what each sent once all are over."""
+        for n, (tool, event, payload, appended) in enumerate(cases):
+            transcript = self.home / f'{n}.jsonl'
+            # A result from before the wait: it must not count.
+            transcript.write_text(json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result'}]}}) + '\n')
+            # Returns once the transcript is measured: the wait goes on detached.
+            self.hook(tool, event, {**payload, 'session_id': str(n), 'cwd': f'/w/case{n}', 'transcript_path': str(transcript)},
+                      AGENT_NOTIFY_SETTLE_SECONDS=str(seconds))
+            # Now, while this case is held: starting the next ones takes time. Ends
+            # mid-line, as a line still being written.
+            with transcript.open('a') as f:
+                f.write(''.join(json.dumps(line) + '\n' for line in appended) + '{"type": "us')
+        time.sleep(seconds + 2)  # The last case started last: its hold ends after all others.
+        return [[argv for argv in self.sent() if self.option(argv, '--title').endswith(f' · case{n}')]
+                for n in range(len(cases))]
+
+    def test_permission_resolved_while_held_is_quiet_unresolved_notifies(self):
+        claude = ('claude', 'notice', {'notification_type': 'permission_prompt',
+                                       'message': 'Claude needs your permission to use Bash'})
+        codex = ('codex', 'permission', {'tool_name': 'Bash', 'tool_input': {'command': 'ls'}})
+        # Logged while a prompt waits: none of it means the prompt was answered.
+        noise = [{'type': 'attachment', 'attachment': {'type': 'hook_success'}}, {'type': 'permission-mode'},
+                 {'type': 'event_msg', 'payload': {'type': 'token_count'}},
+                 {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {'type': 'Reasoning'}}},
+                 {'type': 'user', 'message': {'content': 'a queued prompt'}}]
+        resolving = [(claude, {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'is_error': True}]}}),
+                     (claude, {'type': 'system', 'subtype': 'turn_duration'}),
+                     (codex, {'type': 'response_item', 'payload': {'type': 'custom_tool_call_output'}}),
+                     (codex, {'type': 'event_msg', 'payload': {'type': 'item_completed',
+                                                               'item': {'type': 'CommandExecution'}}}),
+                     (codex, {'type': 'event_msg', 'payload': {'type': 'turn_aborted'}})]
+        sent = self.settle([(*claude, noise), (*codex, noise)] + [(*case, noise + [line]) for case, line in resolving])
+        for argvs in sent[:2]:
+            [argv] = argvs
+            self.assertEqual(self.option(argv, '--priority'), 'high')
+        for (case, line), argvs in zip(resolving, sent[2:]):
+            with self.subTest(line):
+                self.assertEqual(argvs, [])
+
+    def test_grok_permission_is_not_held(self):
+        # Grok's transcript ({role, message} lines, grok 2.0.13) has no tool results, and
+        # the pending call's own tool_use line may land after the hook starts: an
+        # assistant line proves nothing, so Grok's wait is sent at once, not held.
+        transcript = self.home / 'grok.jsonl'
+        transcript.write_text(json.dumps({'role': 'assistant', 'message': {'content': [{'type': 'tool_use'}]}}) + '\n')
+        payload = {'session_id': 'g', 'cwd': '/w/grok', 'notification_type': 'permission_prompt', 'level': 'info',
+                   'message': 'Permission required', 'transcript_path': str(transcript)}
+        # Not detached, so a hold would sleep its 30 s here and miss the timeout.
+        subprocess.run([sys.executable, '-I', str(NOTIFY), 'claude', 'notice'], input=json.dumps(payload),
+                       env={**self.env, 'GROK_HOOK_EVENT': 'notification', 'AGENT_NOTIFY_DETACH': '0',
+                            'AGENT_NOTIFY_SETTLE_SECONDS': '30'},
+                       capture_output=True, text=True, timeout=5, check=True)
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Grok needs you · grok')
+        self.assertEqual(self.option(argv, '--group'), 'agent-grok')
+
+    def test_only_permission_waits_are_held(self):
+        transcript = self.home / 't.jsonl'
+        transcript.write_text('')
+        env = {'AGENT_NOTIFY_SETTLE_SECONDS': '30', 'AGENT_NOTIFY_DETACH': '0'}
+        # MCP input is no approver's to give, and an unreadable transcript is no reason to wait.
+        self.hook('claude', 'notice', {'session_id': 's', 'notification_type': 'elicitation_dialog',
+                                       'transcript_path': str(transcript)}, **env)
+        self.hook('claude', 'notice', {'session_id': 's', 'notification_type': 'permission_prompt',
+                                       'transcript_path': str(self.home / 'missing.jsonl')}, **env)
+        self.assertEqual(len(self.sent()), 2)
+        with self.assertRaises(subprocess.TimeoutExpired, msg='a permission wait with a transcript was not held'):
+            subprocess.run([sys.executable, '-I', str(NOTIFY), 'codex', 'permission'], timeout=1,
+                           input=json.dumps({'session_id': 's', 'transcript_path': str(transcript)}),
+                           env={**self.env, **env}, capture_output=True, text=True)
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_tap_opens_termux_and_the_agents_tmux_pane(self):
+        self.hook('claude', 'notice', {'session_id': 's1'})
+        self.assertNotIn('--action', self.sent()[0])  # Probe: no am, no action.
+        self.stub('am')
+        self.stub('tmux')
+        self.hook('claude', 'notice', {'session_id': 's1'})
+        self.hook('claude', 'notice', {'session_id': 's1'}, TMUX='/run/tmux/default,123,0', TMUX_PANE='%7')
+        plain, in_tmux = (self.option(argv, '--action') for argv in self.sent()[1:])
+        self.log.unlink()
+        # As Termux:API runs a tap: dash -c, with none of the hook's PATH.
+        shell = shutil.which('dash') or shutil.which('sh')
+        for action in (plain, in_tmux):
+            subprocess.run([shell, '-c', action], env={'NOTIFY_LOG': str(self.log)}, check=True, timeout=20)
+        opened = ['start', '--user', '0', '-n', 'com.termux/com.termux.app.TermuxActivity']
+        self.assertEqual(self.sent(), [opened, ['-S', '/run/tmux/default', 'switch-client', '-t', '%7'], opened])
+
+    def test_codex_permission_and_question_details(self):
+        self.hook('codex', 'permission', {'session_id': 's', 'cwd': '/w/head', 'hook_event_name': 'PermissionRequest',
+                                         'tool_name': 'Bash', 'tool_input': {'command': 'git push'}})
+        self.hook('codex', 'question', {'session_id': 's', 'cwd': '/w/head', 'hook_event_name': 'PreToolUse',
+                                         'tool_name': 'request_user_input',
+                                         'tool_input': {'questions': [{'question': 'Which branch?'}]}})
+        first, second = self.sent()
+        self.assertEqual(self.option(first, '--content'), 'Approve Bash: git push')
+        self.assertEqual(self.option(second, '--content'), 'Which branch?')
+
+    def test_short_turn_is_quiet_but_the_same_turn_notifies_with_threshold_zero(self):
+        start = {'session_id': 's1', 'cwd': '/p'}
+        self.hook('claude', 'turn-start', start)
+        self.hook('claude', 'turn-end', start)
+        self.assertEqual(self.sent(), [])
+        self.hook('claude', 'turn-start', start)
+        self.hook('claude', 'turn-end', start, AGENT_NOTIFY_MIN_SECONDS='0')
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_long_turn_reports_duration_and_last_message(self):
+        payload = {'session_id': 's1', 'cwd': '/p', 'last_assistant_message': 'All   tests\npass.'}
+        self.hook('codex', 'turn-start', payload)
+        self.age_marker(150)
+        self.hook('codex', 'turn-end', payload)
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Codex finished · p')
+        self.assertEqual(self.option(argv, '--content'), 'after 2m: All tests pass.')
+        self.assertEqual(self.option(argv, '--priority'), 'default')
+
+    def test_unknown_start_still_notifies(self):
+        self.hook('claude', 'turn-end', {'session_id': 'never-started', 'cwd': '/p'})
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--content'), 'Turn finished')
+
+    def test_turn_waiting_on_background_work_is_quiet_until_the_session_is_done(self):
+        # /simplify as Claude 2.1.302 ran it: the prompt's turn ends with four reviewers
+        # in flight, each hand-back wakes a turn with no prompt, the last one finishes.
+        start = {'session_id': 's1', 'cwd': '/p'}
+        waiting = {**start, 'background_tasks': [{'id': 'a1', 'type': 'subagent', 'status': 'running',
+                                                  'description': 'Altitude review'}]}
+        self.hook('claude', 'turn-start', start)
+        self.age_marker(40)
+        self.hook('claude', 'turn-end', waiting)
+        self.hook('claude', 'turn-end', waiting)
+        self.assertEqual(self.sent(), [])
+        self.hook('claude', 'turn-end', {**start, 'background_tasks': [], 'last_assistant_message': 'Applied.'})
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--content'), 'after 40s: Applied.')
+
+    def grok(self, event, payload, **env):
+        """Claude's hook command as Grok runs it: its runner sets GROK_HOOK_EVENT."""
+        return self.hook('claude', event, payload, GROK_HOOK_EVENT='stop', **env)
+
+    def test_claude_hooks_run_by_grok_are_named_grok(self):
+        payload = {'session_id': 'g1', 'cwd': '/p', 'hook_event_name': 'Stop', 'reason': 'end_turn',
+                   'last_assistant_message': 'Done.'}
+        self.grok('turn-start', payload)
+        self.age_marker(40)  # Start and end share Grok's marker.
+        self.grok('turn-end', payload)
+        self.grok('notice', {'session_id': 'g1', 'cwd': '/p', 'message': 'Permission required'})
+        self.hook('claude', 'notice', {'session_id': 'g1', 'cwd': '/p', 'message': 'Claude needs you'})
+        finished, needs, claude = self.sent()
+        self.assertEqual(self.option(finished, '--title'), 'Grok finished · p')
+        self.assertEqual(self.option(finished, '--content'), 'after 40s: Done.')
+        self.assertEqual(self.option(needs, '--title'), 'Grok needs you · p')
+        self.assertEqual([self.option(a, '--group') for a in (finished, needs)], ['agent-grok'] * 2)
+        # Without Grok's variable a Claude hook is Claude's, in its own id space.
+        self.assertEqual(self.option(claude, '--title'), 'Claude needs you · p')
+        self.assertEqual(self.option(claude, '--group'), 'agent-claude')
+        self.assertNotEqual(self.option(claude, '--id'), self.option(needs, '--id'))
+
+    def test_grok_session_end_stop_is_quiet_a_finished_turn_notifies(self):
+        payload = {'session_id': 'g1', 'cwd': '/p', 'hook_event_name': 'Stop'}
+        for reason in ('channel_closed', 'shutdown'):
+            self.grok('turn-end', {**payload, 'reason': reason}, AGENT_NOTIFY_MIN_SECONDS='0')
+        self.assertEqual(self.sent(), [])
+        self.grok('turn-end', {**payload, 'reason': 'end_turn'}, AGENT_NOTIFY_MIN_SECONDS='0')
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_grok_turn_waiting_on_background_work_keeps_its_start(self):
+        start = {'session_id': 'g1', 'cwd': '/p', 'hook_event_name': 'Stop', 'reason': 'end_turn'}
+        self.grok('turn-start', start)
+        self.age_marker(40)
+        self.grok('turn-end', {**start, 'backgroundTasks': [{'id': 'b1', 'type': 'shell', 'status': 'running'}]})
+        self.assertEqual(self.sent(), [])
+        self.grok('turn-end', {**start, 'backgroundTasks': [], 'last_assistant_message': 'Slept.'})
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--content'), 'after 40s in total: Slept.')
+
+    def test_late_grok_failure_leaves_the_next_prompt_timer_alone(self):
+        state = self.home / '.local/state/agent-notify'
+        a = {'session_id': 'g', 'promptId': 'a'}
+        b = {'session_id': 'g', 'promptId': 'b'}
+        failure = {'hook_event_name': 'StopFailure', 'error': 'rate_limit'}
+        for delayed, long_b in ((a, False), ({'session_id': 'g'}, True)):
+            with self.subTest(delayed=delayed):
+                self.log.unlink(missing_ok=True)
+                if delayed == a:
+                    self.grok('turn-start', a)
+                    self.age_marker(90)
+                self.grok('turn-start', b)
+                self.grok('turn-end', {**delayed, **failure})
+                self.assertEqual(len(list(state.glob('*.start'))), 1)
+                if long_b:
+                    self.age_marker(90)
+                self.grok('turn-end', {**b, 'hook_event_name': 'Stop', 'reason': 'end_turn'})
+                expected = ['rate_limit', 'after 1m'] if long_b else ['rate_limit']
+                self.assertEqual([self.option(n, '--content') for n in self.sent()], expected)
+                self.assertEqual(list(state.glob('*.start')), [])
+
+    def test_grok_parked_start_survives_wake_submits(self):
+        # Grok's hooks guide: auto-wakes (task and subagent completions, scheduler
+        # fires) run UserPromptSubmit; a live background wake ran none. Either way the
+        # wake that ends the run reports it from the parked start.
+        session = {'session_id': 'g'}
+        stop = {**session, 'hook_event_name': 'Stop', 'reason': 'end_turn', 'backgroundTasks': []}
+        pending = {**stop, 'sessionCrons': [{'id': 'remind', 'recurring': False}]}
+        for submitted in (False, True):
+            with self.subTest(submitted=submitted):
+                self.log.unlink(missing_ok=True)
+                self.grok('turn-start', {**session, 'promptId': 'a'})
+                self.age_marker(90)
+                self.grok('turn-end', {**pending, 'promptId': 'a'})
+                if submitted:
+                    self.grok('turn-start', {**session, 'promptId': 'w1'})
+                self.grok('turn-end', {**pending, 'promptId': 'w1'})
+                self.grok('turn-end', {**stop, 'reason': 'shutdown'})
+                self.assertEqual(self.sent(), [])
+                if submitted:
+                    self.grok('turn-start', {**session, 'promptId': 'w2'})
+                self.grok('turn-end', {**stop, 'promptId': 'w2', 'sessionCrons': []})
+                self.assertEqual([self.option(n, '--content') for n in self.sent()], ['after 1m in total'])
+                self.assertEqual(list((self.home / '.local/state/agent-notify').glob('*.start')), [])
+
+    def test_grok_recurring_schedule_pauses_nothing(self):
+        session = {'session_id': 'g'}
+        stop = {**session, 'hook_event_name': 'Stop', 'reason': 'end_turn', 'backgroundTasks': []}
+        loop = {**stop, 'sessionCrons': [{'id': 'loop', 'recurring': True}]}
+        # A long submitted turn under a /loop is reported, not parked.
+        self.grok('turn-start', {**session, 'promptId': 'a'})
+        self.age_marker(90)
+        self.grok('turn-end', {**loop, 'promptId': 'a'})
+        # A tick with no submit has no start, and one with a submit was short: both quiet.
+        self.grok('turn-end', {**loop, 'promptId': 'tick'})
+        self.grok('turn-start', {**session, 'promptId': 'tick2'})
+        self.grok('turn-end', {**loop, 'promptId': 'tick2'})
+        # Background work parks the start even under a /loop, and its wake reports it.
+        self.grok('turn-start', {**session, 'promptId': 'b'})
+        self.age_marker(90)
+        self.grok('turn-end', {**loop, 'promptId': 'b', 'backgroundTasks': [{'id': 'b1', 'status': 'running'}]})
+        self.grok('turn-end', {**loop, 'promptId': 'wake'})
+        self.assertEqual([self.option(n, '--content') for n in self.sent()], ['after 1m', 'after 1m in total'])
+        self.assertEqual(list((self.home / '.local/state/agent-notify').glob('*.start')), [])
+
+    def test_api_error_names_class_and_detail(self):
+        # StopFailure as the Claude hooks reference shows it; Grok sends the same keys.
+        self.hook('claude', 'turn-end', {'session_id': 'c1', 'cwd': '/p', 'hook_event_name': 'StopFailure',
+                                         'error': 'rate_limit', 'error_details': '429 Too Many Requests',
+                                         'last_assistant_message': 'API Error: Rate limit reached'})
+        self.grok('turn-end', {'session_id': 'g1', 'cwd': '/p', 'hook_event_name': 'StopFailure',
+                               'error': 'rate_limit', 'error_details': '529 overloaded'})
+        self.grok('turn-end', {'session_id': 'g2', 'cwd': '/p', 'hook_event_name': 'StopFailure',
+                               'error': 'unknown', 'last_assistant_message': 'Connection reset'})
+        claude, first, second = self.sent()
+        self.assertEqual(self.option(claude, '--title'), 'Claude stopped with an error · p')
+        self.assertEqual(self.option(claude, '--content'), 'rate_limit: 429 Too Many Requests')
+        self.assertEqual(self.option(first, '--title'), 'Grok stopped with an error · p')
+        self.assertEqual(self.option(first, '--content'), 'rate_limit: 529 overloaded')
+        self.assertEqual(self.option(first, '--priority'), 'high')
+        self.assertEqual(self.option(second, '--content'), 'unknown: Connection reset')
+
+        for tool in ('claude', 'grok'):
+            with self.subTest(tool=tool):
+                self.log.unlink(missing_ok=True)
+                env = {'GROK_HOOK_EVENT': 'stop_failure'} if tool == 'grok' else {}
+                prompt = {'session_id': tool, 'promptId': 'fast'}
+                failure = {**prompt, 'hook_event_name': 'StopFailure', 'error': 'rate_limit'}
+                for end, muted in (({'hook_event_name': 'Stop'}, False), (failure, True), (failure, False)):
+                    self.hook('claude', 'turn-start', prompt, **env)
+                    self.hook('claude', 'turn-end', {**prompt, **end}, AGENT_NOTIFY='0' if muted else '1', **env)
+                    self.assertEqual(list((self.home / '.local/state/agent-notify').glob('*.start')), [])
+                    if muted or end['hook_event_name'] == 'Stop':
+                        self.assertEqual(self.sent(), [])
+                self.assertEqual(len(self.sent()), 1)
+                [alert] = self.sent()
+                self.assertEqual(self.option(alert, '--title'), f'{tool.title()} stopped with an error')
+                self.assertEqual(self.option(alert, '--priority'), 'high')
+        self.log.unlink(missing_ok=True)
+        self.grok('turn-end', {'session_id': 'g', 'hook_event_name': 'StopFailure', 'reason': 'failure',
+                               'sessionCrons': [{'id': 'loop'}], 'backgroundTasks': [{'id': 'b'}],
+                               'error_details': 'Connection lost'})
+        self.assertEqual([self.option(n, '--content') for n in self.sent()], ['Connection lost'])
+
+    def test_silenced_sends_nothing_but_consumes_the_marker(self):
+        payload = {'session_id': 's1', 'cwd': '/p'}
+        self.hook('claude', 'turn-start', payload)
+        self.hook('claude', 'turn-end', payload, AGENT_NOTIFY='0', AGENT_NOTIFY_MIN_SECONDS='0')
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(list((self.home / '.local/state/agent-notify').glob('*.start')), [])
+        self.hook('claude', 'notice', payload)  # Probe: the same setup without the switch sends.
+        self.assertEqual(len(self.sent()), 1)
+
+    def review_payload(self, findings, correctness, turn='t-review'):
+        # The shape Codex 0.162.1 sent for a /review turn (captured live).
+        return {'type': 'agent-turn-complete', 'thread-id': 'review-thread', 'turn-id': turn, 'cwd': '/src/repo',
+                'input-messages': ['Review the current code changes'],
+                'last-assistant-message': review_json(findings, correctness)}
+
+    def test_codex_review_notifies_though_stop_never_fires(self):
+        # The review's UserPromptSubmit carries the parent's session, the review's turn.
+        self.hook('codex', 'turn-start', {'session_id': 'parent', 'turn_id': 't-review', 'cwd': '/src/repo'})
+        self.age_marker(90)
+        result = self.codex_notify(self.review_payload(
+            [{'title': '[P2] Restore addition in add', 'body': 'b', 'priority': 2}], 'patch is incorrect'))
+        self.assertEqual(result.returncode, 0)
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Codex review finished · repo')
+        self.assertEqual(self.option(argv, '--content'), 'after 1m: 1 finding: [P2] Restore addition in add')
+
+    def test_codex_review_without_findings_still_notifies(self):
+        self.codex_notify(self.review_payload([], 'patch is correct'))
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--content'), 'Turn finished: No findings: patch is correct')
+
+    def test_review_notification_survives_codex_exiting(self):
+        """Like a one-shot `codex review`, which exits right after starting notify: the
+        process Codex started must return at once and the delivery carry on without it."""
+        sessions, go = self.home / 'sid', self.home / 'go'
+        # Records the session of the notifier that runs it (it must not be the
+        # caller's), then holds the delivery until the test says go.
+        self.stub('termux-notification', f'import os, time\nopen({str(sessions)!r}, "w").write('
+                  f'str(os.getsid(os.getppid())))\nwhile not os.path.exists({str(go)!r}): time.sleep(0.02)\n'
+                  + RECORDER)
+        notify = subprocess.Popen(notify_argv(self.review_payload([], 'patch is correct')),
+                                  stdin=subprocess.DEVNULL, env=self.env, start_new_session=True)
+        try:
+            notify.wait(timeout=10)  # Returns while the delivery is still held: nobody waits for it.
+        except subprocess.TimeoutExpired:
+            go.touch()
+            raise AssertionError('notify kept its caller waiting for the delivery') from None
+        self.assertEqual(self.sent(), [])
+        try:
+            os.killpg(notify.pid, signal.SIGKILL)  # What remains in the caller's group dies with it.
+        except ProcessLookupError:
+            pass
+        go.touch()
+        for _ in range(100):
+            if self.sent():
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(self.sent()), 1, 'the notifier died with its caller')
+        self.assertNotEqual(int(sessions.read_text()), notify.pid, 'the notifier stayed in its caller\'s session')
+
+    def test_each_review_gets_its_own_notification(self):
+        """notify has no session_id; the review thread's id stands in, so reviews don't collapse."""
+        for thread in ('review-a', 'review-b'):
+            self.codex_notify({**self.review_payload([], 'patch is correct'), 'thread-id': thread})
+        first, second = self.sent()
+        self.assertNotEqual(self.option(first, '--id'), self.option(second, '--id'))
+
+    def test_codex_short_review_is_quiet_like_any_turn(self):
+        self.hook('codex', 'turn-start', {'session_id': 'parent', 'turn_id': 't-review'})
+        self.codex_notify(self.review_payload([], 'patch is correct'))
+        self.assertEqual(self.sent(), [])
+
+    def test_codex_normal_turn_notifies_once_via_stop(self):
+        """notify fires after every Codex turn; only Stop may report a normal one."""
+        turn = {'session_id': 's', 'turn_id': 't1', 'cwd': '/p'}
+        self.hook('codex', 'turn-start', turn)
+        self.age_marker(90)
+        self.codex_notify({'type': 'agent-turn-complete', 'thread-id': 's', 'turn-id': 't1',
+                           'last-assistant-message': 'Done: all tests pass.'})
+        self.assertEqual(self.sent(), [])
+        self.hook('codex', 'turn-end', {**turn, 'last_assistant_message': 'Done.'})  # Marker still there.
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--content'), 'after 1m: Done.')
+        self.assertEqual(list((self.home / '.local/state/agent-notify').iterdir()), [],
+                         'a prose answer needs no Stop record')
+
+    def test_review_shaped_normal_turn_is_reported_once_by_stop(self):
+        """e.g. `codex exec --output-schema`: Stop runs, then notify with review-shaped JSON."""
+        review = review_json()
+        for age, expected in ((120, 1), (None, 0)):  # A long turn, then a short one.
+            self.log.unlink(missing_ok=True)
+            turn = {'session_id': 's', 'turn_id': f't-{age}', 'cwd': '/p'}
+            self.hook('codex', 'turn-start', turn)
+            if age:
+                self.age_marker(age)
+            self.hook('codex', 'turn-end', {**turn, 'last_assistant_message': review})
+            self.codex_notify({'thread-id': 's', 'turn-id': turn['turn_id'], 'cwd': '/p',
+                               'last-assistant-message': review})
+            self.assertEqual(len(self.sent()), expected, f'turn of {age}s')
+        self.assertEqual(list((self.home / '.local/state/agent-notify').iterdir()), [], 'markers left behind')
+
+    def test_only_codex_leaves_a_stop_record(self):
+        """The Stop record exists for Codex's notify; another harness has nothing to consume it."""
+        self.hook('claude', 'turn-end', {'session_id': 's', 'turn_id': 't', 'last_assistant_message': review_json()})
+        self.assertFalse((self.home / '.local/state/agent-notify').exists())
+        self.hook('codex', 'turn-end', {'session_id': 's', 'turn_id': 't', 'last_assistant_message': review_json()})
+        self.assertTrue((self.home / '.local/state/agent-notify').exists())  # Probe: Codex does.
+
+    def test_old_markers_are_pruned(self):
+        # A start whose turn never ended, and a Stop record whose notify never came
+        # (a notify of the user's own leaves Codex's Stop records unconsumed).
+        self.hook('claude', 'turn-start', {'session_id': 'abandoned'})
+        self.hook('codex', 'turn-end', {'session_id': 's', 'turn_id': 'no-notify', 'last_assistant_message': review_json()})
+        state = self.home / '.local/state/agent-notify'
+        old = list(state.iterdir())
+        self.assertEqual(sorted(p.suffix for p in old), ['.start', '.stopped'])
+        for path in old:
+            os.utime(path, (time.time() - 3 * 86400,) * 2)
+        self.hook('claude', 'turn-start', {'session_id': 'new'})
+        self.assertEqual([p.exists() for p in old], [False, False])
+        self.assertEqual(len(list(state.glob('*.start'))), 1)
+
+    def test_payload_without_a_session_shares_no_marker(self):
+        """A missing session id must not become one shared session (the string 'None')."""
+        self.hook('antigravity', 'turn-start', {'invocationNum': 0})
+        self.assertFalse((self.home / '.local/state/agent-notify').exists())
+        self.hook('antigravity', 'turn-start', {'conversationId': 'c', 'invocationNum': 0})  # Probe.
+        self.assertTrue((self.home / '.local/state/agent-notify').exists())
+
+    def hang(self):
+        """A wrapper that starts its own client and hangs, like a stuck termux-api.
+        Returns a function giving both pids once they exist. Survivors of a failing
+        test are killed at cleanup."""
+        pids = self.home / 'pids'
+        self.stub('termux-notification', 'import os, subprocess, sys, time\n'
+                  'client = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+                  f'open({str(pids)!r}, "w").write(f"{{os.getpid()}} {{client.pid}}")\ntime.sleep(60)\n')
+
+        def read():
+            for _ in range(100):
+                if pids.exists() and len(pids.read_text().split()) == 2:
+                    return [int(pid) for pid in pids.read_text().split()]
+                time.sleep(0.1)
+            self.fail('the stub never started')
+
+        def kill_survivors():
+            for pid in read() if pids.exists() else ():
+                if alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+        self.addCleanup(kill_survivors)
+        return read
+
+    def test_alive_detects_a_running_process(self):
+        """Positive probe: a liveness check that always says "gone" would pass every leak test."""
+        sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.assertTrue(alive(sleeper.pid))
+        sleeper.kill()
+        for _ in range(50):  # Unreaped, so a zombie until wait(): stopped counts as gone.
+            if not alive(sleeper.pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(alive(sleeper.pid))
+        sleeper.wait()
+        self.assertFalse(alive(sleeper.pid))
+
+    def test_hung_notifier_leaves_no_process_behind(self):
+        pids = self.hang()
+        started = time.monotonic()
+        result = self.hook('claude', 'notice', {'session_id': 's'})
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertIn('no notification was delivered', result.stderr)
+        self.assertEqual([pid for pid in pids() if alive(pid)], [], 'the termux-api client outlived the hook')
+
+    def test_cancelled_hook_takes_its_clients_with_it(self):
+        """A harness cancels a hook by signalling the hook's group, which no longer
+        includes the notifier's own group."""
+        pids = self.hang()
+        hook = subprocess.Popen([sys.executable, '-I', str(NOTIFY), 'claude', 'notice'],
+                                stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, start_new_session=True)
+        hook.stdin.write(b'{"session_id": "s"}')
+        hook.stdin.close()
+        running = pids()
+        os.killpg(hook.pid, signal.SIGTERM)
+        hook.wait(timeout=10)
+        self.assertIn(b'Cancelled: SIGTERM', hook.stderr.read())
+        hook.stderr.close()
+        self.assertEqual([pid for pid in running if alive(pid)], [], 'cancelling the hook orphaned its clients')
+
+    def test_one_id_per_session(self):
+        self.hook('claude', 'notice', {'session_id': 'a'})
+        self.hook('claude', 'turn-end', {'session_id': 'a'})
+        self.hook('claude', 'notice', {'session_id': 'b'})
+        ids = [self.option(argv, '--id') for argv in self.sent()]
+        self.assertEqual(ids[0], ids[1], 'finished must replace the same turn\'s "needs you"')
+        self.assertNotEqual(ids[0], ids[2])
+
+    def test_long_text_is_clipped(self):
+        self.hook('claude', 'notice', {'session_id': 's', 'hook_event_name': 'Notification', 'message': 'x' * 500})
+        [argv] = self.sent()
+        self.assertEqual(len(self.option(argv, '--content')), 140)
+
+    def test_antigravity_question_is_allowed_and_notifies(self):
+        # The args exactly as agy 1.3.4 sent them: options come before the question.
+        args = {'questions': [{'is_multi_select': False, 'options': ['Tea', 'Coffee'], 'question': 'Tea or coffee?'}],
+                'toolAction': 'Asking beverage preference', 'toolSummary': 'Beverage preference question'}
+        result = self.hook('antigravity', 'question', {
+            'conversationId': 'c1', 'workspacePaths': ['/src/my-project'],
+            'toolCall': {'name': 'ask_question', 'args': args}})
+        # An empty reply would deny the question (seen live, agy 1.3.4).
+        self.assertEqual(json.loads(result.stdout), {'decision': 'allow'})
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Antigravity needs you · my-project')
+        self.assertEqual(self.option(argv, '--content'), 'Tea or coffee?')
+
+    def test_antigravity_never_allows_any_other_tool(self):
+        result = self.hook('antigravity', 'question', {'conversationId': 'c1',
+                                                         'toolCall': {'name': 'run_command', 'args': {}}})
+        self.assertEqual(json.loads(result.stdout), {})
+        for event in ('turn-start', 'turn-end'):
+            self.assertEqual(json.loads(self.hook('antigravity', event, {'conversationId': 'c1'}).stdout), {})
+
+    def test_antigravity_garbage_input_still_gets_json(self):
+        result = self.hook('antigravity', 'turn-end', 'not json')
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout), {})
+
+    def test_antigravity_cancel_is_quiet_error_is_loud(self):
+        self.hook('antigravity', 'turn-end', {'conversationId': 'c', 'terminationReason': 'USER_CANCELED'})
+        self.assertEqual(self.sent(), [])
+        self.hook('antigravity', 'turn-end', {'conversationId': 'c', 'terminationReason': 'ERROR', 'error': 'quota'})
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Antigravity stopped with an error')
+        self.assertEqual(self.option(argv, '--content'), 'quota')
+
+    def test_antigravity_turn_starts_at_invocation_zero_only(self):
+        call = {'conversationId': 'c'}
+        self.hook('antigravity', 'turn-start', {**call, 'invocationNum': 0})
+        self.age_marker(600)
+        self.hook('antigravity', 'turn-start', {**call, 'invocationNum': 3})  # Mid-turn: keeps the start.
+        self.hook('antigravity', 'turn-end', call)
+        self.assertEqual(len(self.sent()), 1)
+        self.hook('antigravity', 'turn-start', {**call, 'invocationNum': 0})
+        self.age_marker(600)
+        self.hook('antigravity', 'turn-start', {**call, 'invocationNum': 0})  # A new turn: restarts.
+        self.hook('antigravity', 'turn-end', call)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_failures_never_fail_the_hook(self):
+        (self.bin / 'termux-notification').unlink()
+        result = self.hook('claude', 'notice', {'session_id': 's'})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('no notification was delivered', result.stderr)
+        self.stub('termux-notification', 'import sys\nsys.exit(3)\n')
+        result = self.hook('claude', 'notice', {'session_id': 's'})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('no notification was delivered', result.stderr)
+
+    def test_tags_name_their_tool_and_are_never_all_digits(self):
+        """Termux:API uses --id as the Android tag: a tag that is all digits could
+        replace another script's numeric notification. Every tag names its tool."""
+        for prefix in (None, 'mine-', '931', ''):
+            with self.subTest(prefix=prefix):
+                self.log.unlink(missing_ok=True)
+                env = {} if prefix is None else {'AGENT_NOTIFY_ID_PREFIX': prefix}
+                for tool in ('claude', 'codex', 'antigravity'):
+                    self.hook(tool, 'notice', {'session_id': 's', 'conversationId': 's'}, **env)
+                self.hook('claude', 'notice', {'session_id': 's'}, GROK_HOOK_EVENT='notification', **env)
+                ids = [self.option(argv, '--id') for argv in self.sent()]
+                expected = 'agent-notify-' if prefix is None else prefix
+                self.assertEqual(len(ids), 4)
+                for tag, tool in zip(ids, ('claude', 'codex', 'antigravity', 'grok')):
+                    self.assertRegex(tag, rf'\A{re.escape(expected)}{tool}-[0-9a-f]{{4}}\Z')
+                    self.assertFalse(tag.isdigit())
+                self.assertEqual(len(set(ids)), 4)
+
+    def test_redact_sends_what_happened_without_its_text(self):
+        payload = {'session_id': 's', 'cwd': '/src/secret-client'}
+        waits = [('codex', 'question', {**payload, 'tool_name': 'request_user_input',
+                                         'tool_input': {'questions': [{'question': 'Push to prod?'}]}}),
+                 ('codex', 'permission', {**payload, 'tool_name': 'Bash', 'tool_input': {'command': 'curl -H token'}}),
+                 ('claude', 'notice', {**payload, 'notification_type': 'elicitation_dialog', 'message': 'MCP asks x'}),
+                 ('claude', 'turn-end', {**payload, 'hook_event_name': 'StopFailure', 'error': 'rate_limit',
+                                         'error_details': 'account 42 over quota'}),
+                 ('claude', 'turn-end', {**payload, 'last_assistant_message': 'The password is hunter2'})]
+        for redact in ('0', '1'):
+            self.log.unlink(missing_ok=True)
+            for tool, event, data in waits:
+                self.hook(tool, event, data, AGENT_NOTIFY_REDACT=redact, AGENT_NOTIFY_MIN_SECONDS='0',
+                          AGENT_NOTIFY_SETTLE_SECONDS='0', AGENT_NOTIFY_DETACH='0')
+            sent = [(self.option(a, '--title'), self.option(a, '--content')) for a in self.sent()]
+            texts = ' '.join(title + ' ' + content for title, content in sent)
+            secrets = ('Push to prod', 'curl', 'MCP asks', 'account 42', 'hunter2', 'secret-client')
+            if redact == '0':  # Probe: without the switch every secret is shown.
+                self.assertTrue(all(secret in texts for secret in secrets), texts)
+                continue
+            self.assertFalse([secret for secret in secrets if secret in texts], texts)
+            self.assertEqual([content for _, content in sent],
+                             ['Has a question', 'Needs approval', 'Waiting for you', 'See the session.', 'Turn finished'])
+            self.assertEqual(sent[3][0], 'Claude stopped with an error')
+
+    def test_redacted_codex_review_keeps_its_title_and_drops_its_findings(self):
+        self.codex_notify(self.review_payload([{'title': '[P1] Leaks the key'}], 'patch is incorrect'),
+                          AGENT_NOTIFY_REDACT='1')
+        [argv] = self.sent()
+        self.assertEqual(self.option(argv, '--title'), 'Codex review finished')
+        self.assertEqual(self.option(argv, '--content'), 'Turn finished')
+
+
+class Delivery(unittest.TestCase):
+    """The delivery path loaded in-process: what runs only when something is sent."""
+
+    def run_hook(self, event, home, stdin='{"session_id": "s"}', path=NOTIFY, cwd=None):
+        """Runs the hook as __main__ in a fresh interpreter; prints whether procgroup was loaded."""
+        code = ('import io, runpy, sys\n'
+                'sys.argv = [sys.argv[1], "claude", sys.argv[2]]\n'
+                'sys.stdin = io.StringIO(' + repr(stdin) + ')\n'
+                'try:\n    runpy.run_path(sys.argv[0], run_name="__main__")\n'
+                'except SystemExit:\n    pass\n'
+                'print("procgroup" in sys.modules, file=sys.stderr)\n')
+        bin_dir = Path(home) / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        stub = bin_dir / 'termux-notification'
+        stub.write_text(f'#!{sys.executable}\n')
+        stub.chmod(0o755)
+        result = subprocess.run([sys.executable, '-B', '-I', '-c', code, str(path), event],
+                                env={'HOME': str(home), 'PATH': str(bin_dir)}, cwd=cwd,
+                                capture_output=True, text=True, timeout=20)
+        return result.stderr.strip().splitlines()[-1]
+
+    def test_process_support_is_loaded_only_to_deliver(self):
+        """turn-start runs on every Antigravity model call: it must stay cheap."""
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(self.run_hook('turn-start', home), 'False')
+            self.assertEqual(self.run_hook('notice', home), 'True')  # Probe: a delivery loads it.
+
+    def test_isolated_startup_from_symlink_and_another_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            entry = Path(directory) / 'agent-notify.py'
+            entry.symlink_to(NOTIFY)
+            self.assertEqual(self.run_hook('notice', directory, path=entry, cwd=directory), 'True')
+            code = ('import runpy, sys; m = runpy.run_path(sys.argv[1], run_name="import_probe"); '
+                    'assert m["bounded"]([sys.executable, "-c", "pass"]); '
+                    'assert not m["bounded"]([sys.executable, "-c", "raise SystemExit(3)"])')
+            subprocess.run([sys.executable, '-B', '-I', '-c', code, str(entry)], cwd=directory,
+                           capture_output=True, text=True, timeout=20, check=True)
+
+    def test_cleanup_error_is_not_delivered(self):
+        module = runpy.run_path(str(NOTIFY), run_name='delivery_probe')
+        sys.path.insert(0, str(ROOT / 'lib'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'lib'))
+        import procgroup
+        with mock.patch.object(procgroup, 'run', side_effect=procgroup.CleanupError()):
+            self.assertFalse(module['bounded'](['unused']))
+        with mock.patch.object(procgroup, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            self.assertTrue(module['bounded'](['unused']))  # Probe: a clean run is delivered.
+
+
+class Installer(Home):
+    def setUp(self):
+        super().setUp()
+        for d in ('.claude', '.codex', '.gemini/config', '.grok'):
+            (self.home / d).mkdir(parents=True)
+        self.claude = self.home / '.claude/settings.json'
+        self.codex = self.home / '.codex/hooks.json'
+        self.antigravity = self.home / '.gemini/config/hooks.json'
+        self.codex_config = self.home / '.codex/config.toml'
+        # A private copy of the checkout, so the commands it writes name a path of
+        # this test's own. Backups go to the test HOME's state directory.
+        repo = self.home / 'repo'
+        repo.mkdir()
+        for name in ('agent-notify.py', 'install-hooks.py'):
+            shutil.copy2(ROOT / name, repo / name)
+        shutil.copytree(ROOT / 'lib', repo / 'lib', ignore=shutil.ignore_patterns('__pycache__'))
+        self.installer = repo / 'install-hooks.py'
+        self.script = repo / 'agent-notify.py'
+        self.backups = self.home / '.local/state/agent-notify/backups'
+
+    def backed_up(self, pattern='notify-*'):
+        return list(self.backups.glob(pattern)) if self.backups.exists() else []
+
+    def install(self, *args):
+        return subprocess.run([sys.executable, '-I', str(self.installer), *args], env=self.env,
+                              capture_output=True, text=True, timeout=20)
+
+    def commands(self, config, event):
+        return [h['command'] for g in config['hooks'][event] for h in g['hooks']]
+
+    def test_fresh_install_wires_every_harness(self):
+        self.assertEqual(self.install().returncode, 0)
+        claude = json.loads(self.claude.read_text())
+        self.assertEqual(sorted(claude['hooks']), ['Notification', 'PreToolUse', 'Stop', 'StopFailure', 'UserPromptSubmit'])
+        self.assertTrue(self.commands(claude, 'StopFailure')[0].endswith(' claude turn-end'))
+        self.assertEqual(claude['hooks']['Notification'][0]['matcher'], 'permission_prompt|elicitation_dialog')
+        codex = json.loads(self.codex.read_text())
+        self.assertEqual(sorted(codex['hooks']), ['PermissionRequest', 'PreToolUse', 'Stop', 'UserPromptSubmit'])
+        self.assertEqual(codex['hooks']['PreToolUse'][0]['matcher'], 'request_user_input')
+        ag = json.loads(self.antigravity.read_text())['agent-notify']
+        self.assertEqual(sorted(ag), ['PreInvocation', 'PreToolUse', 'Stop'])
+        self.assertEqual(ag['PreToolUse'][0]['matcher'], 'ask_question')
+        self.assertTrue(ag['Stop'][0]['command'].endswith('antigravity turn-end'))
+        self.assertEqual(self.claude.stat().st_mode & 0o777, 0o600)
+        # Grok runs the Claude file, so its question tool is matched there.
+        self.assertEqual(claude['hooks']['PreToolUse'][0]['matcher'], 'AskUserQuestion|ask_user_question')
+        # No Grok hook file: consensus refuses a Grok turn while one is enabled.
+        self.assertEqual(list((self.home / '.grok').iterdir()), [])
+
+    def test_standalone_grok_install_without_claude(self):
+        for detected in ('neither', 'directory', 'executable', 'custom-claude-dir'):
+            with self.subTest(detected=detected):
+                home = self.home / detected
+                home.mkdir()
+                self.env['HOME'] = str(home)
+                grok = home / '.grok'
+                settings = home / '.claude/settings.json'
+                # Claude's own setting: Grok alone still reads ~/.claude.
+                custom = home / 'custom-claude'
+                if detected == 'custom-claude-dir':
+                    self.env['CLAUDE_CONFIG_DIR'] = str(custom)
+                if detected in ('directory', 'custom-claude-dir'):
+                    grok.mkdir()
+                elif detected == 'executable':
+                    self.stub('grok')
+                self.install('--remove').check_returncode()
+                self.assertFalse(settings.parent.exists())
+                self.install().check_returncode()
+                if detected == 'neither':
+                    self.assertFalse(settings.parent.exists())
+                    continue
+                self.assertTrue(settings.is_file())
+                config = json.loads(settings.read_text())
+                self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+                self.assertTrue(self.commands(config, 'StopFailure')[0].endswith(' claude turn-end'))
+                self.assertIn('ask_user_question', config['hooks']['PreToolUse'][0]['matcher'])
+                self.install().check_returncode()
+                self.assertEqual(json.loads(settings.read_text()), config)
+                self.install('--remove').check_returncode()
+                self.assertEqual(json.loads(settings.read_text()), {})
+                self.assertEqual(grok.exists(), detected in ('directory', 'custom-claude-dir'))
+                self.assertEqual(list(grok.glob('*')), [])
+                self.assertFalse(custom.exists())
+                self.env.pop('CLAUDE_CONFIG_DIR', None)
+
+    def test_both_claude_and_grok_with_custom_claude_dir_wires_and_removes_both(self):
+        # Claude follows CLAUDE_CONFIG_DIR; Grok scans only ~/.claude/settings.json.
+        self.assertNotIn('notify: grok', self.install().stdout)  # One file in the default layout.
+        self.install('--remove').check_returncode()
+        self.claude.unlink()
+        custom = self.home / 'custom-claude'
+        custom.mkdir()
+        self.env['CLAUDE_CONFIG_DIR'] = str(custom)
+        result = self.install()
+        result.check_returncode()
+        self.assertIn(f'notify: grok wired into {self.claude}', result.stdout)
+        wired = {}
+        for settings in (custom / 'settings.json', self.claude):
+            wired[settings] = json.loads(settings.read_text())
+            self.assertTrue(self.commands(wired[settings], 'StopFailure')[0].endswith(' claude turn-end'))
+        self.install().check_returncode()
+        self.assertEqual({path: json.loads(path.read_text()) for path in wired}, wired)
+        self.install('--remove').check_returncode()
+        self.assertEqual([json.loads(path.read_text()) for path in wired], [{}, {}])
+
+    def test_generated_command_actually_notifies(self):
+        """Verify the generator, not just its output: run what it wrote."""
+        self.stub('termux-notification')
+        self.install()
+        claude = json.loads(self.claude.read_text())
+        [command] = self.commands(claude, 'Notification')
+        env = {**self.env, 'PATH': f'{self.bin}:{Path(sys.executable).parent}'}
+        subprocess.run([shutil.which('sh'), '-c', command], input=json.dumps({'session_id': 's', 'message': 'probe'}),
+                       env=env, text=True, timeout=20, check=True)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_generated_command_run_by_grok_is_named_grok(self):
+        """The Claude file's command, started by Grok's hook runner."""
+        self.stub('termux-notification')
+        self.install()
+        [command] = self.commands(json.loads(self.claude.read_text()), 'Notification')
+        env = {**self.env, 'PATH': f'{self.bin}:{Path(sys.executable).parent}', 'GROK_HOOK_EVENT': 'notification'}
+        subprocess.run([shutil.which('sh'), '-c', command], input=json.dumps({'session_id': 's', 'message': 'probe'}),
+                       env=env, text=True, timeout=20, check=True)
+        [argv] = self.sent()
+        self.assertEqual(argv[argv.index('--title') + 1], 'Grok needs you')
+
+    def test_rerun_is_a_no_op_and_takes_no_backup(self):
+        self.install()
+        first = self.claude.read_text()
+        result = self.install()
+        self.assertIn('claude wired into', result.stdout)
+        self.assertIn('(unchanged)', result.stdout)
+        self.assertEqual(self.claude.read_text(), first)
+        self.assertEqual(self.backed_up(), [])
+
+    def test_foreign_hooks_and_settings_survive_install_and_remove(self):
+        foreign = {'matcher': '', 'hooks': [{'type': 'command', 'command': 'say-done'}]}
+        self.claude.write_text(json.dumps({'model': 'opus', 'hooks': {'Stop': [foreign]}}))
+        self.antigravity.write_text(json.dumps({'mine': {'Stop': [{'command': 'x'}]}}))
+        self.install()
+        claude = json.loads(self.claude.read_text())
+        self.assertEqual(claude['model'], 'opus')
+        self.assertEqual(claude['hooks']['Stop'][0], foreign)
+        self.assertEqual(len(claude['hooks']['Stop']), 2)
+        self.assertTrue(self.backed_up('notify-claude-*'), 'a changed file is backed up')
+        self.assertEqual(self.install('--remove').returncode, 0)
+        self.assertEqual(json.loads(self.claude.read_text()), {'model': 'opus', 'hooks': {'Stop': [foreign]}})
+        self.assertEqual(json.loads(self.antigravity.read_text()), {'mine': {'Stop': [{'command': 'x'}]}})
+        self.assertEqual(json.loads(self.codex.read_text()), {})
+
+    def test_unreadable_config_is_refused_and_untouched(self):
+        self.claude.write_text('{"hooks": ')
+        self.codex.write_text('[1, 2]')
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('claude NOT wired', result.stderr)
+        self.assertIn('codex NOT wired', result.stderr)
+        self.assertEqual(self.claude.read_text(), '{"hooks": ')
+        self.assertEqual(self.codex.read_text(), '[1, 2]')
+        self.assertIn('agent-notify', json.loads(self.antigravity.read_text()))  # The healthy one still installs.
+
+    def test_codex_notify_goes_above_the_first_table_and_comments_survive(self):
+        original = '# my settings\nmodel = "gpt"\n\n[tui]  # the TUI\nscreen = true\n'
+        self.codex_config.write_text(original)
+        self.assertEqual(self.install().returncode, 0)
+        text = self.codex_config.read_text()
+        self.assertIn('# my settings', text)
+        self.assertIn('[tui]  # the TUI', text)
+        self.assertLess(text.index('notify = '), text.index('[tui]'))
+        self.assertIn('codex-review wired into', self.install().stdout)
+        self.assertEqual(self.codex_config.read_text(), text, 'a re-run changes nothing')
+        self.install('--remove')
+        self.assertEqual(self.codex_config.read_text(), original)
+
+    def test_an_existing_files_permissions_are_kept(self):
+        self.claude.write_text('{}')
+        self.claude.chmod(0o640)
+        self.install()
+        self.assertIn('hooks', json.loads(self.claude.read_text()))
+        self.assertEqual(self.claude.stat().st_mode & 0o777, 0o640)
+
+    def test_codex_config_without_a_final_newline(self):
+        self.codex_config.write_text('model = "gpt"')  # No table, no final newline.
+        self.assertEqual(self.install().returncode, 0)
+        config = tomllib.loads(self.codex_config.read_text())
+        self.assertEqual(config['model'], 'gpt')
+        self.assertIn('notify', config)
+        self.install('--remove')
+        self.assertEqual(tomllib.loads(self.codex_config.read_text()), {'model': 'gpt'})
+
+    def test_someone_elses_codex_notify_is_left_alone(self):
+        original = 'notify = ["my-notifier"]\n'
+        self.codex_config.write_text(original)
+        result = self.install()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('has its own notify command; left alone', result.stdout)
+        self.assertEqual(self.codex_config.read_text(), original)
+
+    def test_codex_notify_ignores_brackets_inside_values(self):
+        for value, newline in (
+            ('matrix = [\n  [1, 2]\n]\n', '\n'),
+            ('banner = """\n[not a table]\nnotify = ["python3", "-I", "/old/agent-notify.py", "codex", "turn-complete"]\n"""\n', '\r\n'),
+        ):
+            with self.subTest(value=value):
+                original = (value + '[profiles."a]b"] # keep this comment\nprompt = "test"\n').replace('\n', newline)
+                self.codex_config.write_bytes(original.encode())
+                result = self.install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                content = self.codex_config.read_bytes().decode()
+                entry = tomllib.loads(content)['notify']
+                self.assertEqual(entry, ['python3', '-I', str(self.script), 'codex', 'turn-complete'])
+                self.assertEqual(tomllib.loads(content), {**tomllib.loads(original), 'notify': entry})
+                self.assertEqual(self.install().returncode, 0)
+                self.assertEqual(self.codex_config.read_bytes(), content.encode())
+                self.assertEqual(self.install('--remove').returncode, 0)
+                self.assertEqual(self.codex_config.read_bytes(), original.encode())
+
+    def test_codex_edit_that_would_change_other_values_is_refused(self):
+        # Ours by value, but a quoted key the line scan cannot own: refused, not doubled.
+        original = '"notify" = ["python3", "-I", "/old/agent-notify.py", "codex", "turn-complete"]\n'
+        self.codex_config.write_text(original)
+        result = self.install('--remove')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('edit would change more than notify', result.stderr)
+        self.assertEqual(self.codex_config.read_text(), original)
+
+    def test_unparseable_codex_config_is_refused(self):
+        self.codex_config.write_text('model = \n')
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('codex-review NOT wired', result.stderr)
+        self.assertEqual(self.codex_config.read_text(), 'model = \n')
+
+    def test_generated_codex_notify_actually_notifies(self):
+        """Run the array exactly as Codex does: the payload appended as the last argument."""
+        self.stub('termux-notification')
+        self.install()
+        command = tomllib.loads(self.codex_config.read_text())['notify']
+        env = {**self.env, 'PATH': f'{self.bin}:{Path(sys.executable).parent}'}
+        subprocess.run(command + [json.dumps({'turn-id': 't', 'last-assistant-message': review_json()})],
+                       stdin=subprocess.DEVNULL, env={**env, 'AGENT_NOTIFY_DETACH': '0'}, timeout=20, check=True)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_absent_harness_is_skipped(self):
+        (self.home / '.codex').rmdir()
+        result = self.install()
+        self.assertIn('codex skipped', result.stdout)
+        self.assertFalse(self.codex.exists())
+        self.assertTrue(self.claude.exists())
+
+    def installer_module(self):
+        return runpy.run_path(str(self.installer), run_name='installer_probe')
+
+    def test_installer_knows_the_notifiers_tools_and_events(self):
+        installer, notifier = self.installer_module(), runpy.run_path(str(NOTIFY), run_name='names_probe')
+        self.assertEqual(installer['TOOLS'], tuple(notifier['NAMES']))
+        self.assertEqual(installer['EVENTS'], notifier['EVENTS'])
+
+    def test_hooks_are_recognised_by_their_command_wherever_the_script_lives(self):
+        ours = self.installer_module()['ours_command']
+        for command in ('python3 -I /opt/old-checkout/notify/agent-notify.py claude turn-end',
+                        "python3 -I '/opt/my checkout/agent-notify.py' codex permission",
+                        'python3 -B -I /x/agent-notify.py antigravity question',
+                        '/usr/bin/python3 /x/agent-notify.py grok notice'):
+            with self.subTest(command=command):
+                self.assertTrue(ours(command))
+        for command in ('python3 /x/agent-notify.py claude unknown-event',
+                        'python3 /x/agent-notify.py codex',
+                        'python3 /x/agent-notify.py.bak claude turn-end',
+                        'python3 /x/my-agent-notify.py claude turn-end',
+                        'python3 -c pass /x/agent-notify.py claude turn-end',
+                        "sh -c 'python3 /x/agent-notify.py claude turn-end'",
+                        'node /x/agent-notify.py claude turn-end',
+                        "python3 '/x/agent-notify.py claude turn-end",
+                        'say-done', None, 42):
+            with self.subTest(command=command):
+                self.assertFalse(ours(command))
+
+    def test_legacy_and_moved_hooks_are_replaced_by_one_set(self):
+        """An older checkout's hooks (another path, the same commands) are taken out in
+        the same write that adds ours: never both, never neither."""
+        old = '/opt/old-checkout/notify/agent-notify.py'
+        foreign = {'hooks': [{'type': 'command', 'command': 'say-done'}]}
+        def legacy(tool, events):
+            return {'hooks': {event: [{**({'matcher': matcher} if matcher else {}),
+                                       'hooks': [{'type': 'command', 'command': f'python3 -I {old} {tool} {ours}'}]}]
+                              for event, (ours, matcher) in events.items()}}
+        module = self.installer_module()
+        claude = legacy('claude', module['CLAUDE'])
+        claude['hooks']['Stop'].insert(0, foreign)
+        self.claude.write_text(json.dumps(claude))
+        self.codex.write_text(json.dumps(legacy('codex', module['CODEX'])))
+        self.codex_config.write_text(f'model = "gpt"\nnotify = {json.dumps(["python3", "-I", old, "codex", "turn-complete"])}\n')
+        self.antigravity.write_text(json.dumps({'agent-notify': {'Stop': [{'command': f'python3 -I {old} antigravity turn-end'}]},
+                                                'mine': {'Stop': [{'command': 'x'}]}}))
+        self.install().check_returncode()
+        new = f'python3 -I {self.script}'
+        for path, events in ((self.claude, module['CLAUDE']), (self.codex, module['CODEX'])):
+            config = json.loads(path.read_text())
+            for event in events:
+                with self.subTest(path=path.name, event=event):
+                    commands = [c for c in self.commands(config, event) if c != 'say-done']
+                    self.assertEqual(len(commands), 1)
+                    self.assertTrue(commands[0].startswith(new + ' '))
+            self.assertNotIn(old, path.read_text())
+        self.assertEqual(self.commands(json.loads(self.claude.read_text()), 'Stop')[0], 'say-done')
+        self.assertEqual(tomllib.loads(self.codex_config.read_text()),
+                         {'model': 'gpt', 'notify': ['python3', '-I', str(self.script), 'codex', 'turn-complete']})
+        ag = json.loads(self.antigravity.read_text())
+        self.assertEqual(ag['mine'], {'Stop': [{'command': 'x'}]})
+        self.assertNotIn(old, self.antigravity.read_text())
+        self.assertTrue(ag['agent-notify']['Stop'][0]['command'].startswith(new + ' '))
+        self.assertEqual(sorted(p.name.split('-2')[0] for p in self.backed_up()),
+                         ['notify-antigravity', 'notify-claude', 'notify-codex', 'notify-codex-review'])
+        # And back: --remove takes the new set out and leaves the foreign ones.
+        self.install('--remove').check_returncode()
+        self.assertEqual(json.loads(self.claude.read_text()), {'hooks': {'Stop': [foreign]}})
+        self.assertEqual(tomllib.loads(self.codex_config.read_text()), {'model': 'gpt'})
+
+    def test_a_foreign_codex_notify_naming_the_script_is_left_alone(self):
+        original = 'notify = ["my-wrapper", "--then", "/x/agent-notify.py", "codex", "turn-complete"]\n'
+        self.codex_config.write_text(original)
+        result = self.install()
+        self.assertIn('has its own notify command; left alone', result.stdout)
+        self.assertEqual(self.codex_config.read_text(), original)
+
+    def test_backups_honour_xdg_state_home_and_are_private(self):
+        self.claude.write_text('{}')
+        state = self.home / 'xdg-state'
+        self.env['XDG_STATE_HOME'] = str(state)
+        self.install().check_returncode()
+        backups = state / 'agent-notify/backups'
+        self.assertEqual([p.name.split('-2')[0] for p in backups.iterdir()], ['notify-claude'])
+        self.assertEqual(backups.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(self.backups.exists())
+        self.assertEqual([p.name for p in (self.home / 'repo').iterdir() if p.name.startswith('.')], [])
+
+    def test_backups_survive_marker_pruning(self):
+        self.claude.write_text('{}')
+        self.install().check_returncode()
+        state = self.home / '.local/state/agent-notify'
+        [backup] = self.backed_up()
+        stale = state / 'abandoned.start'
+        stale.write_text('0')
+        old = time.time() - 5 * 86400
+        for path in (backup, self.backups, stale):
+            os.utime(path, (old, old))
+        subprocess.run([sys.executable, '-I', str(self.script), 'claude', 'turn-start'], input='{"session_id": "s"}',
+                       env=self.env, capture_output=True, text=True, timeout=20, check=True)
+        self.assertFalse(stale.exists())  # Probe: pruning ran.
+        self.assertTrue(backup.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

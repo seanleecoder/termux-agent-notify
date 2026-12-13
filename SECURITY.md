@@ -1,0 +1,25 @@
+# Security policy
+
+Please report security problems privately through GitHub's
+[private vulnerability reporting](https://github.com/seanleecoder/termux-agent-notify/security/advisories/new)
+rather than in a public issue. Include the version (the newest heading in
+CHANGELOG.md, or the commit), what you ran and what happened.
+
+## Trust model
+
+agent-notify runs as your Termux user, started by your coding agents' hooks,
+and trusts that user's files and PATH. It does not defend against another
+process running as the same user.
+
+- The hook reads the JSON payload its harness passes and, for a permission
+  wait, the session transcript the payload names. It runs
+  `termux-notification`, and the tap action runs `am` and, inside tmux, `tmux`.
+- Notification text can contain prompt, command and error text from your
+  sessions; see "Privacy and the lock screen" in the [README](README.md).
+- Its state directory (`$XDG_STATE_HOME/agent-notify`, by default
+  `~/.local/state/agent-notify`) holds one start time per running turn, and in
+  `backups/` (mode 0700) copies of the harness settings files the installer
+  changed.
+- The installer edits only the user-level hook files listed in the README, and
+  only entries whose command runs `agent-notify.py`. It never writes Grok's own
+  hook files.

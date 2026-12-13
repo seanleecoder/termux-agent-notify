@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.1.0
+
+First public release.
+
+- Termux notifications when Claude Code, Codex, Antigravity or Grok Build needs
+  you or finishes a turn of 30 seconds or more; Claude and Grok API errors at
+  once. One hook script, `agent-notify.py`, and an installer,
+  `install-hooks.py`, for each tool's user-level hooks.
+- The installer recognises its entries by their command, wherever the script
+  lives, and replaces them in one write per file.
+- Backups of changed files go to `$XDG_STATE_HOME/agent-notify/backups/`.
+- `AGENT_NOTIFY_REDACT=1` sends what happened without its text.
+- Notification tags are `<prefix><tool>-<hex>` (`AGENT_NOTIFY_ID_PREFIX`,
+  default `agent-notify-`), never all digits.
+- `lib/procgroup.py` is agent-check's, copied unchanged at v0.1.0-2-g8f019f9.

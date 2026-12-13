@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Wire agent-notify.py into each installed harness's user-level hooks.
+
+    install-hooks.py [--remove]
+
+Claude Code: ~/.claude/settings.json   Codex: ~/.codex/hooks.json
+Antigravity: ~/.gemini/config/hooks.json
+Codex /review: top-level `notify` in ~/.codex/config.toml, since Codex runs no
+Stop hook for a review thread. Set only where there is none: edited as text so
+comments survive, and refused unless re-parsing shows exactly that change.
+
+Grok Build runs the Claude file's hooks too (`[compat.claude] hooks`, on by
+default), and agent-notify.py tells its runs apart, so the Claude file is Grok's
+wiring even when Claude is absent. Grok reads only ~/.claude/settings.json, so
+when Claude's CLAUDE_CONFIG_DIR points elsewhere both files are wired, the second
+as `grok`. It matches ask_user_question there. Grok gets no hook file of its
+own: Grok has no switch that disables its own hook files per process, whereas
+it can turn the Claude file's hooks off (GROK_CLAUDE_HOOKS_ENABLED=false), so
+tools that run Grok headless can keep notifications out of their turns.
+
+User-level on purpose: a notification is about you, not a project, and none of
+these files is in a repo. An entry is ours when its command runs a script named
+agent-notify.py with a known tool and event, wherever that script lives, so a
+re-run replaces it (also after the checkout moved) and every hook someone else
+added is left alone. A file that is not a JSON object is refused, never
+overwritten; a changed one is backed up first to
+$XDG_STATE_HOME/agent-notify/backups/ (~/.local/state/agent-notify/backups/).
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / 'lib'))
+import config_edit  # noqa: E402  (lib/, located through HERE above)
+
+SCRIPT = HERE / 'agent-notify.py'
+SCRIPT_NAME = 'agent-notify.py'
+# agent-notify.py's NAMES and EVENTS; a test keeps them equal.
+TOOLS = ('claude', 'codex', 'antigravity', 'grok')
+EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice')
+ANTIGRAVITY_NAME = 'agent-notify'
+CODEX_NOTIFY = ['python3', '-I', str(SCRIPT), 'codex', 'turn-complete']
+
+
+def backups():
+    state = os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state'
+    return Path(state) / 'agent-notify' / 'backups'
+
+
+def ours_argv(argv):
+    """True for `python3 [-I|-B…] …/agent-notify.py <tool> <event>`: what this installer
+    writes, from any checkout, including older ones under another directory."""
+    if not isinstance(argv, list) or len(argv) < 4 or not all(isinstance(arg, str) for arg in argv):
+        return False
+    *head, script, tool, event = argv
+    return (bool(head) and os.path.basename(head[0]) == 'python3'
+            and all(re.fullmatch(r'-[IB]+', flag) for flag in head[1:])
+            and os.path.basename(script) == SCRIPT_NAME and tool in TOOLS and event in EVENTS)
+
+
+def ours_command(command):
+    try:
+        return ours_argv(shlex.split(command)) if isinstance(command, str) else False
+    except ValueError:  # Unbalanced quotes: not a command this installer wrote.
+        return False
+
+
+def handler(tool, event):
+    return {'type': 'command', 'command': f'python3 -I {shlex.quote(str(SCRIPT))} {tool} {event}', 'timeout': 10}
+
+
+def group(tool, event, matcher=None):
+    entry = {'hooks': [handler(tool, event)]}
+    return {'matcher': matcher, **entry} if matcher else entry
+
+
+# Event -> (our event, matcher). Claude's idle_prompt is left out on purpose: it
+# fires a minute after every finished turn, which "finished" already covered.
+# agent-notify.py's settles() tells permission_prompt from the rest by payload.
+# StopFailure runs instead of Stop when an API error ends the turn, in Claude
+# (hooks reference) and in Grok alike.
+CLAUDE = {'UserPromptSubmit': ('turn-start', None),
+          'Stop': ('turn-end', None),
+          'StopFailure': ('turn-end', None),
+          'Notification': ('notice', 'permission_prompt|elicitation_dialog'),
+          'PreToolUse': ('question', 'AskUserQuestion|ask_user_question')}
+CODEX = {'UserPromptSubmit': ('turn-start', None),
+         'Stop': ('turn-end', None),
+         'PermissionRequest': ('permission', None),
+         'PreToolUse': ('question', 'request_user_input')}
+
+
+def ours(entry):
+    return ours_command(entry.get('command')) if isinstance(entry, dict) else False
+
+
+def without_ours(groups):
+    """The same groups with our handlers taken out; a group left empty is dropped."""
+    kept = []
+    for g in groups:
+        if isinstance(g, dict) and isinstance(g.get('hooks'), list):
+            rest = [h for h in g['hooks'] if not ours(h)]
+            if rest:
+                kept.append({**g, 'hooks': rest})
+            elif not g['hooks']:
+                kept.append(g)  # Someone else's empty group: not ours to tidy.
+        else:
+            kept.append(g)
+    return kept
+
+
+def merge_grouped(config, tool, events, remove):
+    hooks = config.setdefault('hooks', {})
+    if not isinstance(hooks, dict):
+        raise ValueError('"hooks" is not an object')
+    for event, (ours_event, matcher) in events.items():
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f'"hooks.{event}" is not a list')
+        groups = without_ours(groups)
+        if not remove:
+            groups.append(group(tool, ours_event, matcher))
+        if groups:
+            hooks[event] = groups
+        else:
+            hooks.pop(event, None)
+    if not hooks:
+        config.pop('hooks')
+    return config
+
+
+def merge_antigravity(config, remove):
+    config.pop(ANTIGRAVITY_NAME, None)
+    if not remove:
+        # Flat lists for loop events, matcher groups for tool events (agy's hooks docs).
+        config[ANTIGRAVITY_NAME] = {
+            'PreInvocation': [handler('antigravity', 'turn-start')],
+            'Stop': [handler('antigravity', 'turn-end')],
+            'PreToolUse': [group('antigravity', 'question', 'ask_question')]}
+    return config
+
+
+def json_edit(merge):
+    """A text edit from a dict merge. No file and nothing to add stays no file."""
+    def edit(text, remove):
+        config = merge(config_edit.json_object(text), remove)
+        if not config and not text.strip():
+            return text, None
+        return json.dumps(config, indent=2) + '\n', None
+    return edit
+
+
+def codex_notify(text, remove):
+    """(new text, note): our top-level notify line set or removed. Another notify is left alone."""
+    tomllib = config_edit.toml()
+    expected = tomllib.loads(text)  # TOMLDecodeError is a ValueError, reported by the caller.
+    current = expected.pop('notify', None)
+    if current is not None and not ours_argv(current):
+        return text, 'has its own notify command; left alone, so /review will not notify'
+    lines, newline = config_edit.toml_lines(text)
+    top = next(config_edit.toml_table_headers(lines), len(lines))
+    owned = set(config_edit.toml_statement_lines(
+        lines[:top], lambda line: SCRIPT_NAME in line and re.match(r'[ \t]*notify[ \t]*=', line),
+    ))
+    head = [line for index, line in enumerate(lines[:top]) if index not in owned]
+    tail = lines[top:]
+    if not remove:
+        if not tail and head and not head[-1].endswith('\n'):
+            head[-1] += newline
+        head.append('notify = ' + json.dumps(CODEX_NOTIFY) + newline)
+        expected['notify'] = CODEX_NOTIFY
+    new = ''.join(head + tail)
+    if tomllib.loads(new) != expected:
+        raise ValueError('edit would change more than notify; edit it by hand')
+    return new, None
+
+
+def targets(home):
+    default = home / '.claude'  # Grok scans only this one; CLAUDE_CONFIG_DIR is Claude's.
+    claude = Path(os.environ.get('CLAUDE_CONFIG_DIR') or default)
+    codex = Path(os.environ.get('CODEX_HOME') or home / '.codex')
+    gemini = home / '.gemini/config'
+    has_claude = claude.is_dir() or shutil.which('claude')
+    has_grok = (home / '.grok').is_dir() or shutil.which('grok')
+    has_codex = codex.is_dir() or shutil.which('codex')
+    if not has_claude:
+        claude = default
+    edit = json_edit(lambda c, r: merge_grouped(c, 'claude', CLAUDE, r))
+    grok = [('grok', default / 'settings.json', True, edit)] if (
+        has_claude and has_grok and claude.resolve() != default.resolve()) else []
+    return [('claude', claude / 'settings.json', has_claude or has_grok, edit), *grok,
+            ('codex', codex / 'hooks.json', has_codex, json_edit(lambda c, r: merge_grouped(c, 'codex', CODEX, r))),
+            ('codex-review', codex / 'config.toml', has_codex, codex_notify),
+            ('antigravity', gemini / 'hooks.json', gemini.is_dir(), json_edit(merge_antigravity))]
+
+
+def main(argv):
+    remove = argv[1:] == ['--remove']
+    if argv[1:] not in ([], ['--remove']):
+        print(f'usage: {argv[0]} [--remove]', file=sys.stderr)
+        return 2
+    if not SCRIPT.is_file():
+        print(f'install-hooks: {SCRIPT} is missing', file=sys.stderr)
+        return 1
+    failed = False
+    for name, path, present, edit in targets(Path.home()):
+        if not present:
+            print(f'  notify: {name} skipped (not installed)')
+            continue
+        try:
+            old = config_edit.read(path)
+            new, note = edit(old, remove)
+            changed = config_edit.write(path, old, new, backups(), f'notify-{name}')
+        except (OSError, ValueError) as error:
+            print(f'  notify: {name} NOT wired -- {path}: {error}; file left untouched', file=sys.stderr)
+            failed = True
+            continue
+        if note:
+            print(f'  notify: {name} {path} {note}')
+            continue
+        verb = 'removed from' if remove else 'wired into'
+        print(f'  notify: {name} {verb} {path}' + ('' if changed else ' (unchanged)'))
+        if name == 'codex' and changed and not remove:
+            print('  notify: codex runs new hooks only after you approve them: open codex and accept the review')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
