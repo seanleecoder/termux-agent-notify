@@ -224,7 +224,7 @@ class Notifier(Home):
     def test_background_subagent_wait_is_not_settled_by_the_main_thread(self):
         """Claude raises a background subagent's permission prompt without agent_id
         (seen live, 2.1.346): the main thread finishing must not drop it while a
-        recently active subagent has a call open, or cannot be checked."""
+        subagent from this session has a call open, or cannot be checked."""
         def line(role, part):
             return json.dumps({'type': role, 'message': {'id': 'm1', 'content': [part]}}) + '\n'
         use = lambda key: line('assistant', {'type': 'tool_use', 'id': key})
@@ -235,7 +235,11 @@ class Notifier(Home):
         cases = [('subagent call open', use('X'), '', None, 1),
                  ('subagent call answered', use('X'), done('X'), None, 0),
                  ('late-flushed opener', use('Y') + done('Y'), use('Z'), None, 1),
-                 ('subagent idle for long', use('X'), '', 'old', 0),
+                 ('queued wait without session marker', use('X'), '', 'old', 1),
+                 ('old call answered', use('X') + done('X'), '', 'old', 0),
+                 ('abandoned before resume', use('X'), '', 'resume', 0),
+                 ('compact keeps queued wait', use('X'), '', 'compact', 1),
+                 ('too many transcripts', use('X') + done('X'), '', 'limit', 1),
                  ('no subagents', None, '', None, 0),
                  ('history too large to read', big + use('Y') + done('Y'), '', None, 1),
                  ('subagents unreadable', use('Y') + done('Y'), '', 'locked', locked)]
@@ -247,8 +251,19 @@ class Notifier(Home):
             if initial is not None:
                 own.parent.mkdir(parents=True)
                 own.write_text(initial)
-                if mode == 'old':
+                if mode in ('old', 'compact'):
                     os.utime(own, (time.time() - 3600,) * 2)
+                if mode == 'resume':
+                    os.utime(own, (time.time() - 60,) * 2)
+                if mode == 'compact':
+                    self.hook('claude', 'session-start', {'session_id': f'b{n}', 'source': 'startup'})
+                    boundary = self.home / '.local/state/agent-notify' / f'{zlib.crc32(f"claude:b{n}".encode()):08x}.session'
+                    os.utime(boundary, (time.time() - 7200,) * 2)
+                if mode in ('resume', 'compact'):
+                    self.hook('claude', 'session-start', {'session_id': f'b{n}', 'source': mode})
+                if mode == 'limit':
+                    for i in range(16):
+                        (own.parent / f'agent-extra{i}.jsonl').write_text(initial)
             self.hook('claude', 'notice', {'notification_type': 'permission_prompt', 'message': 'Claude needs your permission',
                                            'session_id': f'b{n}', 'cwd': f'/w/bg{n}', 'transcript_path': str(main)},
                       AGENT_NOTIFY_SETTLE_SECONDS=str(seconds))
@@ -367,6 +382,31 @@ class Notifier(Home):
         first, second = self.sent()
         self.assertEqual(self.option(first, '--content'), 'Approve Bash: git push')
         self.assertEqual(self.option(second, '--content'), 'Which branch?')
+        for command, redact, expected in [(['git', 'push', 'origin'], '0', 'Approve Bash: git push origin'),
+                                          (['ls', '-l'], '0', 'Approve Bash: ls -l'),
+                                          (['git', 'push', 'origin'], '1', 'Needs approval')]:
+            with self.subTest(command=command, redact=redact):
+                self.hook('codex', 'permission', {'tool_name': 'Bash',
+                                                  'tool_input': {'cwd': '/work', 'command': command}},
+                          AGENT_NOTIFY_REDACT=redact)
+                self.assertEqual(self.option(self.sent()[-1], '--content'), expected)
+
+    def test_deep_tool_arguments_do_not_drop_a_wait(self):
+        # Avoid relying on the fixture encoder's recursion limit. Some Python
+        # versions refuse the input at decode time; they must still alert.
+        depth = sys.getrecursionlimit() + 100
+        deep = '[' * depth + '"other"' + ']' * depth
+        self.hook('codex', 'permission', '{"tool_name":"Bash","tool_input":' + deep + '}')
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(self.option(self.sent()[0], '--content'), ('Approve Bash: other', 'Needs approval'))
+        transcript = self.home / 'deep.jsonl'
+        transcript.write_text(json.dumps({'type': 'response_item', 'payload': {
+            'type': 'function_call', 'call_id': 'A', 'arguments': deep}}) + '\n')
+        self.hook('codex', 'permission', {'tool_name': 'Bash', 'tool_input': {'command': 'make test'},
+                                          'transcript_path': str(transcript)},
+                  AGENT_NOTIFY_DETACH='0', AGENT_NOTIFY_SETTLE_SECONDS='0')
+        self.assertEqual(len(self.sent()), 2)
+        self.assertEqual(self.option(self.sent()[-1], '--content'), 'Approve Bash: make test')
 
     def test_short_turn_is_quiet_but_the_same_turn_notifies_with_threshold_zero(self):
         start = {'session_id': 's1', 'cwd': '/p'}
@@ -413,13 +453,45 @@ class Notifier(Home):
         waiting = {**start, 'background_tasks': [{'id': 'a1', 'type': 'subagent', 'status': 'running',
                                                   'description': 'Altitude review'}]}
         self.hook('claude', 'turn-start', start)
-        self.age_marker(40)
+        self.age_marker(90)  # Allow time for the three hook processes to start.
         self.hook('claude', 'turn-end', waiting)
         self.hook('claude', 'turn-end', waiting)
         self.assertEqual(self.sent(), [])
         self.hook('claude', 'turn-end', {**start, 'background_tasks': [], 'last_assistant_message': 'Applied.'})
         [argv] = self.sent()
-        self.assertEqual(self.option(argv, '--content'), 'after 40s in total: Applied.')
+        self.assertEqual(self.option(argv, '--content'), 'after 1m in total: Applied.')
+
+    def test_long_followups_while_shell_or_monitor_runs(self):
+        main = runpy.run_path(str(NOTIFY))['main']
+        for tool, field in (('claude', 'background_tasks'), ('grok', 'backgroundTasks')):
+            with self.subTest(tool=tool), mock.patch.dict(os.environ, self.env, clear=True), \
+                    mock.patch.dict(main.__globals__, send=mock.Mock(return_value=True)), \
+                    mock.patch('time.time') as clock:
+                sent = main.__globals__['send']
+                def fire(at, event, prompt, **payload):
+                    clock.return_value = at
+                    main(['hook', tool, event], {'session_id': 's', 'promptId': prompt, **payload})
+
+                shell = [{'type': 'shell'}]
+                fire(0, 'turn-start', 'launch')
+                fire(50, 'turn-end', 'launch', **{field: shell})
+                fire(60, 'turn-end', 'wake', **{field: shell})
+                fire(70, 'turn-start', 'short')
+                fire(99, 'turn-end', 'short', **{field: shell})
+                fire(100, 'turn-start', 'mixed')
+                fire(150, 'turn-end', 'mixed', **{field: shell + [{'type': 'subagent'}]})
+                sent.assert_not_called()
+                for at, kind in ((200, 'shell'), (300, 'monitor')):
+                    fire(at, 'turn-start', kind)
+                    fire(at + 30, 'turn-end', kind, **{field: [{'type': kind}]})
+                    fire(at + 31, 'turn-end', kind, **{field: [{'type': kind}]})
+                if tool == 'grok':
+                    fire(400, 'turn-start', 'cron')
+                    fire(450, 'turn-end', 'cron', backgroundTasks=shell, sessionCrons=[{'recurring': False}])
+                fire(600, 'turn-end', 'done', **{field: []})
+                self.assertEqual([call.args[3] for call in sent.call_args_list],
+                                 ['after 30s (background work continues)'] * 2 + ['after 10m in total'])
+                self.assertFalse(list((self.home / '.local/state/agent-notify').glob('*.start')))
 
     def test_claude_prompt_during_background_work_keeps_original_start(self):
         start = {'session_id': 'c1'}
@@ -713,16 +785,22 @@ class Notifier(Home):
         that follows; one that delivers still keeps it quiet."""
         self.stub('termux-notification', "import os, sys\nif os.environ.get('NOTIFY_FAIL'):\n    sys.exit(1)\n" + RECORDER)
         review = review_json()
-        for label, fail, by_stop, by_notify in (('delivery failed', '1', 0, 1), ('delivered', '', 1, 0)):
+        for label, fail, enabled, by_stop, by_notify in (('delivery failed', '1', '1', 0, 1),
+                                                         ('delivered', '', '1', 1, 0),
+                                                         ('muted', '', '0', 0, 0)):
             with self.subTest(label):
                 self.log.unlink(missing_ok=True)
                 turn = {'session_id': 's', 'turn_id': f't-{len(label)}', 'cwd': '/p'}
                 self.hook('codex', 'turn-start', turn)
-                self.age_marker(120)
-                self.hook('codex', 'turn-end', {**turn, 'last_assistant_message': review}, NOTIFY_FAIL=fail)
+                self.age_marker(150)
+                self.hook('codex', 'turn-end', {**turn, 'last_assistant_message': review},
+                          NOTIFY_FAIL=fail, AGENT_NOTIFY=enabled)
                 self.assertEqual(len(self.sent()), by_stop)
                 self.codex_notify({'thread-id': 's', 'turn-id': turn['turn_id'], 'cwd': '/p', 'last-assistant-message': review})
                 self.assertEqual(len(self.sent()), by_stop + by_notify)
+                if by_notify:
+                    self.assertEqual(self.option(self.sent()[0], '--content'), 'after 2m: No findings: patch is correct')
+                self.assertEqual(list((self.home / '.local/state/agent-notify').iterdir()), [])
 
     def test_only_codex_leaves_a_stop_record(self):
         """The Stop record exists for Codex's notify; another harness has nothing to consume it."""
@@ -735,14 +813,15 @@ class Notifier(Home):
         # A start whose turn never ended, and a Stop record whose notify never came
         # (a notify of the user's own leaves Codex's Stop records unconsumed).
         self.hook('claude', 'turn-start', {'session_id': 'abandoned'})
+        self.hook('claude', 'session-start', {'session_id': 'other', 'source': 'startup'})
         self.hook('codex', 'turn-end', {'session_id': 's', 'turn_id': 'no-notify', 'last_assistant_message': review_json()})
         state = self.home / '.local/state/agent-notify'
         old = list(state.iterdir())
-        self.assertEqual(sorted(p.suffix for p in old), ['.start', '.stopped'])
+        self.assertEqual(sorted(p.suffix for p in old), ['.session', '.start', '.stopped'])
         for path in old:
             os.utime(path, (time.time() - 3 * 86400,) * 2)
         self.hook('claude', 'turn-start', {'session_id': 'new'})
-        self.assertEqual([p.exists() for p in old], [False, False])
+        self.assertFalse(any(p.exists() for p in old))
         self.assertEqual(len(list(state.glob('*.start'))), 1)
 
     def test_prune_tolerates_markers_another_hook_removed(self):
@@ -1376,6 +1455,19 @@ class Installer(Home):
                 self.assertEqual(self.codex_config.read_bytes(), content.encode())
                 self.assertEqual(self.install('--remove').returncode, 0)
                 self.assertEqual(self.codex_config.read_bytes(), original.encode())
+
+    def test_identical_multiline_codex_notify_is_not_moved_or_backed_up(self):
+        original = ('notify = [\n  "python3", "-I", # keep this comment\n'
+                    f'  {json.dumps(str(self.script))}, "codex", "turn-complete",\n]\n'
+                    'model = "test"\n[tui]\nscreen = true\n')
+        self.codex_config.write_text(original)
+        result = self.install()
+        result.check_returncode()
+        self.assertIn(f'codex-review wired into {self.codex_config} (unchanged)', result.stdout)
+        self.assertEqual(self.codex_config.read_bytes(), original.encode())
+        self.assertEqual(self.backed_up('notify-codex-review-*'), [])
+        self.install('--remove').check_returncode()
+        self.assertEqual(self.codex_config.read_text(), 'model = "test"\n[tui]\nscreen = true\n')
 
     def test_multiline_codex_notify_replaced_and_removed(self):
         header = b'# user settings\r\n'

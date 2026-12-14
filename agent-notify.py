@@ -33,10 +33,9 @@ AGENT_NOTIFY_ID_PREFIX to change the prefix of the notification tags. Claude and
 the duration check. Runs on every Antigravity model call, so anything only a
 delivery needs is imported there.
 
-A turn that ends with background work in flight stays quiet, and the turn that
-ends with nothing left reports the whole run. Grok also waits for a one-shot
-schedule. Claude and Grok park the run's start separately so another prompt
-cannot reset it. The Stop that ends the run reports it "in total".
+Claude and Grok park the first start while background work is in flight.
+Later long turns can still notify if only shells or monitors remain. Grok also
+waits for a one-shot schedule. The final Stop reports the run "in total".
 
 A permission wait is held for AGENT_NOTIFY_SETTLE_SECONDS (default 20) first:
 both harnesses fire it before their own approver (Claude's auto-mode classifier,
@@ -65,15 +64,14 @@ ID_PREFIX = 'agent-notify-'
 NOTIFY_TIMEOUT = 5
 SNIPPET = 140
 SETTLE_SECONDS = 20
+MARKER_TTL = 2 * 86400
 # Codex response items for tools the API runs itself: no call_id, no output.
 SERVER_CALLS = ('web_search_call', 'image_generation_call')
 # Bound the transcript bytes examined on each side of a permission event.
 TRANSCRIPT_WINDOW = 1024 * 1024
 # A background subagent's permission prompt names neither the subagent nor its
-# call (seen live, Claude Code 2.1.346). Subagent transcripts changed this
-# recently may hold that call; more of them than the limit, or one larger than
-# the bound, cannot be checked, and the wait is sent.
-SUBAGENT_RECENT = 600
+# call (seen live, Claude Code 2.1.346). Bound the session's transcript scan
+# by file count and size, not by how long a call may have waited.
 SUBAGENT_LIMIT = 16
 SUBAGENT_BYTES = 4 * 1024 * 1024
 # A Codex command shorter than this is too common to tell its call apart.
@@ -117,13 +115,13 @@ def marker(tool, key, kind='start'):
     return Path(state) / 'agent-notify' / f'{digest(tool, key):08x}.{kind}'
 
 
-def prune(directory, days=2):
+def prune(directory):
     """A turn that never ends (interrupted, killed) leaves its marker behind."""
-    cutoff = time.time() - days * 86400
+    cutoff = time.time() - MARKER_TTL
     with os.scandir(directory) as entries:
         for entry in entries:
             try:
-                if entry.name.endswith(('.start', '.stopped')) and entry.stat().st_mtime < cutoff:
+                if entry.name.endswith(('.start', '.stopped', '.session')) and entry.stat().st_mtime < cutoff:
                     os.unlink(entry.path)
             except FileNotFoundError:
                 continue  # Another hook pruned it first.
@@ -135,15 +133,16 @@ def put(path, content=''):
     prune(path.parent)
 
 
-def take(path):
-    """The marker's content, removing it; None when there is none."""
+def read_marker(path, *, consume=True):
+    """Read and normally consume a marker; None when there is none."""
     if not path:
         return None
     try:
         content = path.read_text()
     except OSError:
         return None
-    path.unlink(missing_ok=True)
+    if consume:
+        path.unlink(missing_ok=True)
     return content
 
 
@@ -173,11 +172,12 @@ def mark_start(tool, path, data):
     put(path, str(time.time()))
 
 
-def elapsed(path, paused=None):
+def elapsed(path, paused=None, *, keep_active=False):
     """(seconds since the run started or None when unknown, whether that start was
-    parked across a pause). Consumes both markers. A parked start wins: a wake's own
+    parked across a pause). A parked start wins: a wake's own
     submit wrote the active one, and the run began before it."""
-    active, held = take(path), take(paused) if paused else None
+    active = read_marker(path, consume=not keep_active)
+    held = read_marker(paused)
     for start, parked in ((held, True), (active, False)):
         try:
             return max(0.0, time.time() - float(start)), parked
@@ -269,35 +269,44 @@ def pending_calls(tool, before, turn, complete):
     return pending if complete else None
 
 
+def command_text(value):
+    """The command as a string, including all parts of an argv list."""
+    if isinstance(value, list) and all(isinstance(part, str) for part in value):
+        value = ' '.join(value)
+    return text(value)
+
+
 def codex_needle(data):
     """The waiting command from a Codex PermissionRequest's tool_input (0.177.3
     sends no call ID), or '' when it is too short to tell one call from another."""
-    value = obj(data.get('tool_input')).get('command')
-    if isinstance(value, list) and value and all(isinstance(part, str) for part in value):
-        value = ' '.join(value)
-    value = text(value)
+    value = command_text(obj(data.get('tool_input')).get('command'))
     return value if len(value) >= NEEDLE_MIN else ''
 
 
-def strings(value):
-    """Every string in a JSON value, JSON text inside a string decoded too, and a
-    list of strings also joined as one argv."""
-    if isinstance(value, str):
+def walk(value, *, embedded=False):
+    """Depth-first in input order, without using a Python frame per level."""
+    stack = [value]
+    while stack:
+        value = stack.pop()
         yield value
-        try:
-            inner = json.loads(value)
-        except (ValueError, RecursionError):
-            return
-        if not isinstance(inner, str):
-            yield from strings(inner)
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from strings(item)
-    elif isinstance(value, list):
-        if value and all(isinstance(part, str) for part in value):
-            yield ' '.join(value)
-        for item in value:
-            yield from strings(item)
+        if isinstance(value, dict):
+            stack.extend(reversed(value.values()))
+        elif isinstance(value, list):
+            stack.extend(reversed(value))
+        elif embedded and isinstance(value, str) and value.lstrip().startswith(('{', '[')):
+            try:
+                stack.append(json.loads(value))
+            except ValueError:
+                pass  # Ordinary text, not JSON-encoded arguments.
+
+
+def strings(value):
+    """Include both the raw Codex arguments and their decoded strings and argv."""
+    for item in walk(value, embedded=True):
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, list) and (argv := command_text(item)):
+            yield argv
 
 
 def codex_openers(block, turn):
@@ -305,7 +314,7 @@ def codex_openers(block, turn):
     for line in block.splitlines():
         try:
             entry = json.loads(line)
-        except (ValueError, RecursionError):
+        except ValueError:
             continue
         payload = obj(obj(entry).get('payload'))
         other = payload.get('turn_id') or obj(entry).get('turn_id')
@@ -351,7 +360,10 @@ def resolved(tool, path, offset, data):
     if not target:
         pending = pending_calls(tool, before, turn, start == 0)
         if tool == 'codex':
-            target = codex_waiting_call(data, before, after, pending, turn)
+            try:
+                target = codex_waiting_call(data, before, after, pending, turn)
+            except RecursionError:
+                return False  # The decoder could not check every possible match.
     if target:
         for kind, key, _ in transcript_events(tool, after, turn):
             if kind == 'end' or (kind == 'close' and key == target):
@@ -414,8 +426,21 @@ def resolved_while_held(tool, data):
     return resolved(tool, path, offset, data) and subagents_idle(tool, data)
 
 
+def session_boundary(session):
+    """Compare filesystem timestamps on both sides. Without a reliable boundary
+    all subagent transcripts are candidates, however long the wait."""
+    path = marker('claude', session, 'session')
+    if not path:
+        return None
+    try:
+        started = path.stat().st_mtime
+    except OSError:
+        return None
+    return started if 0 <= time.time() - started < MARKER_TTL else None
+
+
 def subagents_idle(tool, data):
-    """Whether no recently active subagent of the session may be the one waiting.
+    """Whether no subagent of this session may be the one waiting.
     Claude raises a background subagent's permission prompt in the main session
     without agent_id (seen live, 2.1.346), so the main thread's progress cannot
     settle an ID-less wait while a subagent has a call open. Uncertainty sends it."""
@@ -424,25 +449,26 @@ def subagents_idle(tool, data):
         return True
     if not isinstance(path, str) or not path.endswith('.jsonl'):
         return True
-    cutoff = time.time() - SUBAGENT_RECENT
-    recent = []
+    cutoff = session_boundary(data.get('session_id'))
+    candidates = []
     try:
         with os.scandir(Path(path).with_suffix('') / 'subagents') as entries:
             for entry in entries:
                 if not (entry.name.startswith('agent-') and entry.name.endswith('.jsonl')):
                     continue
                 try:
-                    if entry.stat().st_mtime >= cutoff:
-                        recent.append(entry.path)
+                    if cutoff is not None and entry.stat().st_mtime < cutoff:
+                        continue
                 except FileNotFoundError:
                     continue
+                if len(candidates) == SUBAGENT_LIMIT:
+                    return False
+                candidates.append(entry.path)
     except FileNotFoundError:
         return True
     except OSError:
         return False
-    if len(recent) > SUBAGENT_LIMIT:
-        return False
-    for name in recent:
+    for name in candidates:
         try:
             with open(name, 'rb') as transcript:
                 block = transcript.read(SUBAGENT_BYTES + 1)
@@ -467,13 +493,8 @@ def question(value):
 def find(value, pick):
     """Depth-first, the first non-empty pick(node) in a tool's arguments. Antigravity
     lists a question's options before it (seen live), so pick decides, not order."""
-    found = pick(value)
-    if found:
-        return found
-    if isinstance(value, dict):
-        value = list(value.values())
-    for item in value if isinstance(value, list) else ():
-        found = find(item, pick)
+    for item in walk(value):
+        found = pick(item)
         if found:
             return found
     return ''
@@ -497,7 +518,7 @@ def review_of(data):
     """The review result in a Codex turn's last message, or None for any other answer."""
     try:
         review = json.loads(data.get('last_assistant_message') or '', strict=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     ok = isinstance(review, dict) and isinstance(review.get('findings'), list) and 'overall_correctness' in review
     return review if ok else None
@@ -529,11 +550,12 @@ def detail(event, data, name, args):
         return find(args, question) or 'Has a question'
     if not name:
         return 'Needs approval'
-    asked = find(args, text)
+    asked = command_text(obj(args).get('command')) or find(args, text)
     return f'Approve {name}: {asked}' if asked else f'Approve {name}'
 
 
-def message(tool, event, data, project, name, args, seconds, review=None, *, stop_failure=False, total=False):
+def message(tool, event, data, project, name, args, seconds, review=None, *,
+            stop_failure=False, total=False, continuing=False):
     """(title, content, high priority) for this hook call, or None for no notification."""
     redact = redacted()
     where = f' · {project}' if project and not redact else ''
@@ -557,6 +579,8 @@ def message(tool, event, data, project, name, args, seconds, review=None, *, sto
         return f'{NAMES[tool]} stopped with an error{where}', clip((None if redact else error) or 'See the session.'), True
     # A start parked across a pause times the whole run, waits included.
     took = f'after {duration(seconds)}{" in total" if total else ""}' if seconds is not None else 'Turn finished'
+    if continuing:
+        took += ' (background work continues)'
     last = None if redact else review_summary(review) if review else data.get('last_assistant_message')
     what = 'review finished' if review else 'finished'
     return f'{NAMES[tool]} {what}{where}', clip(f'{took}: {last}' if last else took), False
@@ -627,6 +651,12 @@ def antigravity_reply(event, data):
     return {'decision': 'allow'} if name == 'ask_question' else {}
 
 
+def only_shells_or_monitors(tasks):
+    """These tasks can run indefinitely. Unknown tasks still pause the run."""
+    return (isinstance(tasks, list) and bool(tasks)
+            and all(obj(task).get('type') in ('shell', 'monitor') for task in tasks))
+
+
 def main(argv, data):
     if len(argv) not in (3, 4) or argv[1] not in NAMES or argv[2] not in EVENTS:
         print(f'usage: {argv[0]} <{"|".join(NAMES)}> <{"|".join(EVENTS)}> [json]', file=sys.stderr)
@@ -647,6 +677,8 @@ def main(argv, data):
         if tool == 'claude' and key and data.get('source') in ('startup', 'resume') and not text(data.get('agent_id')):
             for path in (active, paused):
                 path.unlink(missing_ok=True)
+            if session:
+                put(marker(tool, session, 'session'))  # Only its mtime matters.
         return
     if event == 'turn-start':
         # Grok's auto-wakes run UserPromptSubmit too (hooks guide), and nothing in it
@@ -654,6 +686,7 @@ def main(argv, data):
         mark_start(tool, active, data)
         return
     crons = []  # Grok's recurring schedules still listed at this turn's end.
+    continuing = False
     if event == 'turn-end' and not stop_failure:
         if tool == 'grok' and data.get('reason') not in (None, '', 'end_turn'):
             return  # Extra Stop at session close (channel_closed, shutdown).
@@ -662,24 +695,29 @@ def main(argv, data):
         # A one-shot schedule will wake the session to finish the run; a recurring
         # one (/loop) may never clear, so it pauses nothing. An entry that does not
         # say it recurs counts as one-shot.
-        if (data.get('background_tasks') or data.get('backgroundTasks')
-                or any(not (isinstance(cron, dict) and cron.get('recurring') is True) for cron in crons)):
-            # Keep the first start across later prompts and wakes without a submit.
-            if paused:
+        one_shot = any(obj(cron).get('recurring') is not True for cron in crons)
+        groups = [data[k] for k in ('background_tasks', 'backgroundTasks') if data.get(k)]
+        if groups or one_shot:
+            if not paused:
+                return
+            if not paused.exists():
                 try:
-                    if paused.exists():
-                        active.unlink(missing_ok=True)
-                    else:
-                        active.replace(paused)
+                    active.replace(paused)
                 except FileNotFoundError:
                     pass  # A wake without a submit has no start of its own.
-            return
+                return
+            if one_shot or not all(only_shells_or_monitors(group) for group in groups):
+                active.unlink(missing_ok=True)
+                return
+            # A watcher must not silence every later prompt. Time this turn
+            # separately, leaving the parked start for the final total.
+            continuing = True
     review = review_of(data) if tool == 'codex' and event in ENDS else None
     stopped = None  # This Stop's word to the notify that follows it.
     if event == 'turn-complete':
         # Codex's notify follows Stop for every turn: only a review, which gets no
         # Stop, is ours -- unless Stop already reported a review-shaped answer.
-        if not review or take(marker(tool, key, 'stopped')) is not None:
+        if not review or read_marker(marker(tool, key, 'stopped')) is not None:
             return
     elif review:
         # A normal turn whose answer looks like a review (`codex exec --output-schema`):
@@ -688,31 +726,31 @@ def main(argv, data):
         stopped = marker(tool, key, 'stopped')
         if stopped:
             put(stopped)
-    # Consume matched starts even when silenced. A failure leaves a parked start: its
-    # payload does not list pending work, and another wake may still finish the run.
+    # StopFailure doesn't list pending work. Like a mid-run update, it must
+    # leave any parked start for the wake that finally finishes the run.
     seconds, total = None, False
     if event in ENDS:
-        seconds, total = elapsed(active, None if stop_failure else paused)
-        if seconds is None and crons:
-            # A /loop tick that woke the session without a submit has no start:
-            # quiet, not an unknown-start alert on every tick.
+        seconds, total = elapsed(active, None if stop_failure or continuing else paused,
+                                 keep_active=stopped is not None)
+        if seconds is None and (crons or continuing):
+            # A /loop tick or background wake may have no submit of its own.
             return
-    if os.environ.get('AGENT_NOTIFY', '1') == '0':
-        return
-    if tool != 'grok' and settles(event, data) and resolved_while_held(tool, data):
-        return
-    note = message(tool, event, data, project, name, args, seconds,
-                   review if event == 'turn-complete' else None, stop_failure=stop_failure, total=total)
-    if not note:
-        return
-    delivered = False
+    note = None
+    if os.environ.get('AGENT_NOTIFY', '1') != '0':
+        if tool != 'grok' and settles(event, data) and resolved_while_held(tool, data):
+            return
+        note = message(tool, event, data, project, name, args, seconds,
+                       review if event == 'turn-complete' else None,
+                       stop_failure=stop_failure, total=total, continuing=continuing)
+    handled = False
     try:
-        delivered = send(tool, session, *note)
+        handled = note is None or send(tool, session, *note)
     finally:
-        if not delivered:
-            # Failed or cancelled: the notify that follows may still report the turn.
-            take(stopped)
-    if not delivered:
+        if stopped:
+            # Delivered or intentionally quiet: suppress the following notify.
+            # Failed or cancelled: let notify retry with the original start.
+            (active if handled else stopped).unlink(missing_ok=True)
+    if not handled:
         print('agent-notify: no notification was delivered', file=sys.stderr)
 
 
@@ -737,7 +775,7 @@ def read_input(argv):
     spelling its keys with hyphens (turn-id). Those are renamed to the hooks' spelling."""
     try:
         data = json.loads(argv[3] if len(argv) == 4 else sys.stdin.read() or '{}', strict=False)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
         return {}

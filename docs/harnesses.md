@@ -38,6 +38,14 @@ open calls finish reopens the wait until it finishes too. That can cost an
 extra alert when the next call outlasts the hold. A call written after the
 others' outputs has not been observed for a waiting command, but would no
 longer go unseen.
+
+If `tool_input.command` is an argument list, the hook joins its strings with
+spaces for both matching and the permission preview. The 8-character minimum
+applies only to matching. The preview still respects clipping and redaction.
+The tests simulate list input and deeply nested arguments. The hook walks
+arguments iteratively; if Python cannot decode a deeply nested payload, a
+wait may have only generic text.
+
 Codex `web_search_call` and `image_generation_call` items without a `call_id`
 are run by the API, never approved, and are skipped.
 
@@ -55,11 +63,29 @@ A background subagent's prompt is different. In a live trial (Claude Code
 `agent_id` and no `tool_use_id`, only "Claude needs your permission". Its
 `PermissionRequest` did carry `agent_id`. The main thread's turn end then fell
 inside the hold, 14.2 s after the alert, and would have settled the wait. So an
-ID-less Claude wait settles only if, in addition, every subagent transcript
-changed in the last 10 minutes has no call open. It reads each one whole.
-More than 16 of them, one over 4 MiB, an unparsable line or a directory it
-cannot read keeps the alert. A background subagent running a long call can
-cost an extra alert on a main-thread wait.
+ID-less Claude wait settles only if, in addition, no subagent in this session
+has a call open. A queued prompt can outlast a fixed time window.
+
+The main session's `startup` or `resume` writes an empty `.session` marker.
+Only transcripts modified strictly before that marker are excluded. Without
+a reliable marker (including after two days), all transcripts in that
+session's subagent directory count. More than 16 files, one over 4 MiB,
+an unparsable line or a read error keeps the alert. An abandoned call or
+a busy session can therefore cause extra alerts for main-thread waits.
+
+## Background shells and monitors in Claude Code and Grok Build
+
+The first `Stop` with background work saves the start and stays quiet.
+On later stops, if **only** `shell` or `monitor` tasks remain and there is
+no one-shot Grok wake pending, a turn with its own start that meets the
+duration threshold reports "background work continues". The saved start
+still times the final "in total" report. A wake without its own start,
+an unknown task type or a mix with other work stays quiet during the pause.
+
+Claude's [Stop input](https://code.claude.com/docs/en/hooks#stop-input)
+doesn't say whether a shell will finish. The hook doesn't guess from the
+command. A long follow-up during a finite build can therefore notify too.
+The tests simulate both harnesses' task lists.
 
 ## Claude Code
 
@@ -117,7 +143,9 @@ cost an extra alert on a main-thread wait.
 - `notify` fires after every turn, **after** `Stop` (seen live). So the
   notifier acts on reviews only, and a `Stop` that reported a review-shaped
   answer (`codex exec --output-schema`) leaves a marker so the following
-  `notify` stays quiet.
+  `notify` stays quiet. If delivery fails or is cancelled, the hook removes
+  that marker and leaves the original start time for the following `notify`.
+  A `notify` that already saw the marker doesn't retry.
 - `notify` is fire-and-forget: a one-shot `codex review` exits about 0.4 s
   later and takes its child with it (seen live). The notifier forks into a
   session of its own first.
@@ -166,8 +194,9 @@ cost an extra alert on a main-thread wait.
   parks the turn's start for the wake that finishes the run, which reports it
   "in total". A recurring entry (`/loop`) parks nothing. A submit does not clear
   a parked start, because the hooks guide says auto-wakes run
-  `UserPromptSubmit` too. The cost: a short prompt typed while a run is parked
-  reports the whole run once.
+  `UserPromptSubmit` too. A long auto-wake can therefore produce the same
+  "background work continues" update as a typed prompt. A short prompt
+  that ends with nothing left reports the whole run once.
 - The Claude file's `SessionStart` hook never runs for Grok. Grok's start
   sources are `new` and `load`, which never match Claude's `startup|resume`
   (Grok hooks guide), and its background service can keep a reopened session's

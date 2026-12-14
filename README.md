@@ -6,7 +6,7 @@ One hook script, wired into each tool's user-level hooks. Python standard
 library only.
 
 ```
-Claude needs you · my-project        Approve Bash: git push
+Claude needs you · my-project        Claude needs your permission to use Bash
 Codex finished · api                 after 4m: All tests pass.
 Grok stopped with an error · web     rate_limit: 529 overloaded
 ```
@@ -91,7 +91,8 @@ The installer edits only user-level files, and only its own entries:
 - Codex: the installer sets the top-level `notify` in `config.toml` only where
   you have none. A `notify` of your own is left alone, and then `/review` does
   not notify. The installer can update its own command even if a TOML
-  formatter wraps the array across lines.
+  formatter wraps the array across lines. If the command already matches,
+  setup leaves the file and its formatting alone.
 - Grok Build runs the hooks in `~/.claude/settings.json` (its
   `[compat.claude] hooks`, on by default), so the installer wires that file even
   without Claude, when it finds `~/.grok` or `grok` on PATH. When Claude's
@@ -105,12 +106,15 @@ The installer edits only user-level files, and only its own entries:
   Claude's and Grok's API errors (`StopFailure`) alert at once, however short
   the turn. An Antigravity turn that ends in an error reports it, after the
   same 30 seconds. A turn you cancelled in Antigravity stays quiet.
-- A turn that ends with background work in flight (Claude's background tasks,
-  Grok's background tasks or one-shot scheduled wake) stays quiet. The turn
-  that ends with nothing left reports the whole run ("after 2h00m in total"),
-  even if you submitted another prompt while the work was running. When Claude
-  starts or resumes a session, a run its previous process left unfinished is
-  dropped, so the next turn reports its own duration. Rerun the installer once
+- Claude and Grok stay quiet the first time a turn ends with background
+  work in flight. When the work finishes, you get the total duration
+  ("after 2h00m in total"), even if you submitted more prompts meanwhile.
+  If only shells or monitors remain, later turns that reach the threshold
+  also report their own duration ("after 2m (background work continues)").
+  This way a dev server can't silence every later turn. A pending one-shot
+  Grok wake keeps those turns quiet.
+- When Claude starts or resumes a session, it drops the previous run's
+  timer so the next turn reports its own duration. Rerun the installer once
   after upgrading to wire that `SessionStart` hook. A Grok run left unfinished
   that way still reports its old start once, and is pruned after 2 days.
 - A **permission** wait from Claude or Codex is held for 20 seconds while
@@ -119,10 +123,10 @@ The installer edits only user-level files, and only its own entries:
   ID, all calls open at the start of the wait must finish. Incomplete
   transcripts can mean an extra alert. Claude raises a background subagent's
   prompt without naming the subagent, so an ID-less Claude wait is also sent
-  while a subagent active in the last 10 minutes has a call open. Codex sends
-  no call ID, so its wait follows the call whose arguments hold the waiting
-  command; without one clear match, any later Codex call keeps the wait open
-  until it finishes. Grok's waits are sent at once.
+  while a subagent from this session has a call open, even after a long
+  wait. Codex sends no call ID, so its wait follows the call whose arguments
+  hold the waiting command. Without one clear match, any later Codex call
+  keeps the wait open until it finishes. Grok's waits are sent at once.
   See [docs/harnesses.md](docs/harnesses.md).
 - Each session has one notification: "finished" replaces that session's
   "needs you".
@@ -144,10 +148,10 @@ All are environment variables of the agent's process:
 | `AGENT_NOTIFY` | `1` | `0` silences every notification |
 | `AGENT_NOTIFY_MIN_SECONDS` | `30` | how long a turn must run before its end notifies |
 | `AGENT_NOTIFY_SETTLE_SECONDS` | `20` | how long a permission wait is held |
-
-A duration that is negative, infinite or not a number counts as its default.
 | `AGENT_NOTIFY_REDACT` | unset | `1` sends what happened without its text (see Privacy) |
 | `AGENT_NOTIFY_ID_PREFIX` | `agent-notify-` | prefix of the notification tags |
+
+A duration that is negative, infinite or not a number counts as its default.
 
 Termux:API uses a notification's `--id` as an Android tag, and a notification
 with the same tag replaces the earlier one. Tags here are
@@ -160,8 +164,9 @@ or turn hooks off in the tool itself (Claude's `disableAllHooks`).
 
 ## Files
 
-- `agent-notify.py`: the hook. Its state, a start time per running turn, lives in
-  `$XDG_STATE_HOME/agent-notify/`; entries older than two days are pruned.
+- `agent-notify.py`: the hook. Turn timers, Claude session timestamps and
+  Codex delivery markers live in `$XDG_STATE_HOME/agent-notify/`; entries
+  older than two days are pruned.
 - `install-hooks.py`: the installer.
 - `lib/config_edit.py`: safe edits of the harnesses' JSON and TOML files.
 - `lib/procgroup.py`: bounded process-group runs, copied from

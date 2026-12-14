@@ -196,6 +196,8 @@ def codex_notify(text, remove):
     tomllib = config_edit.toml()
     expected = tomllib.loads(text)  # TOMLDecodeError is a ValueError, reported by the caller.
     current = expected.pop('notify', None)
+    if not remove and current == CODEX_NOTIFY:
+        return text, None  # Preserve position, comments and multiline formatting.
     if current is not None and not ours_argv(current):
         return text, 'has its own notify command; left alone, so /review will not notify'
     lines, newline = config_edit.toml_lines(text)
