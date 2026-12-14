@@ -131,7 +131,7 @@ All are environment variables of the agent's process:
 
 Termux:API uses a notification's `--id` as an Android tag, and a notification
 with the same tag replaces the earlier one. Tags here are
-`<prefix><tool>-<4 hex digits>`, for example `agent-notify-claude-1a2b`. They
+`<prefix><tool>-<8 hex digits>`, for example `agent-notify-claude-1a2b3c4d`. They
 always contain the tool's name, so they never equal a numeric id another
 script uses.
 

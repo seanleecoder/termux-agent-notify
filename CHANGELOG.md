@@ -12,6 +12,14 @@ First public release.
   lives, and replaces them in one write per file.
 - Backups of changed files go to `$XDG_STATE_HOME/agent-notify/backups/`.
 - `AGENT_NOTIFY_REDACT=1` sends what happened without its text.
-- Notification tags are `<prefix><tool>-<hex>` (`AGENT_NOTIFY_ID_PREFIX`,
-  default `agent-notify-`), never all digits.
+- Notification tags are `<prefix><tool>-<8 hex digits>` (`AGENT_NOTIFY_ID_PREFIX`,
+  default `agent-notify-`), never all digits. A notification shown under an
+  earlier 4-digit tag is not replaced by the next one after upgrading.
+- A Claude subagent's permission wait is settled only by the subagent's own
+  transcript, never by the main thread's calls or turn end.
+- A permission wait stays open when a late-written call from the waiting
+  calls' own message follows their results.
+- The installer keeps a JSON file's indentation and writes its text without
+  `\u` escapes when it rewrites it, and says `NOT removed from` when
+  `--remove` refuses a file.
 - `lib/procgroup.py` is agent-check's, copied unchanged at v0.1.0-2-g8f019f9.

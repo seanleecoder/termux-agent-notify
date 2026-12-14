@@ -63,6 +63,8 @@ ID_PREFIX = 'agent-notify-'
 NOTIFY_TIMEOUT = 5
 SNIPPET = 140
 SETTLE_SECONDS = 20
+# Codex response items for tools the API runs itself: no call_id, no output.
+SERVER_CALLS = ('web_search_call', 'image_generation_call')
 # Bound the transcript bytes examined on each side of a permission event.
 TRANSCRIPT_WINDOW = 1024 * 1024
 
@@ -93,7 +95,7 @@ def digest(tool, session):
 def notification_id(tool, session):
     # One tag per session: "finished" replaces a stale "needs you" from the same turn.
     prefix = os.environ.get('AGENT_NOTIFY_ID_PREFIX', ID_PREFIX)
-    return f'{prefix}{tool}-{digest(tool, session) & 0xFFFF:04x}'
+    return f'{prefix}{tool}-{digest(tool, session):08x}'
 
 
 def marker(tool, key, kind='start'):
@@ -107,9 +109,13 @@ def marker(tool, key, kind='start'):
 def prune(directory, days=2):
     """A turn that never ends (interrupted, killed) leaves its marker behind."""
     cutoff = time.time() - days * 86400
-    for entry in os.scandir(directory):
-        if entry.name.endswith(('.start', '.stopped')) and entry.stat().st_mtime < cutoff:
-            os.unlink(entry.path)
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                if entry.name.endswith(('.start', '.stopped')) and entry.stat().st_mtime < cutoff:
+                    os.unlink(entry.path)
+            except FileNotFoundError:
+                continue  # Another hook pruned it first.
 
 
 def put(path, content=''):
@@ -184,8 +190,10 @@ def obj(value):
 
 
 def call_events(tool, entry, turn):
-    """Yield turn boundaries and paired call IDs. A Codex command item can
-    finish while another command in the same code-mode call awaits approval."""
+    """Yield (kind, call ID, message ID): turn boundaries and paired calls. A Codex
+    command item can finish while another command in the same code-mode call awaits
+    approval. Claude writes each tool_use of one message on its own line, all with
+    that message's ID (seen live, 2.1.346); Codex items carry none."""
     tag = entry.get('type')
     payload = obj(entry.get('payload'))
     other = payload.get('turn_id') or entry.get('turn_id')
@@ -194,22 +202,25 @@ def call_events(tool, entry, turn):
     if tool == 'codex':
         kind = text(payload.get('type'))
         if tag == 'event_msg' and kind in ('task_complete', 'turn_aborted'):
-            yield 'end', ''
+            yield 'end', '', ''
         elif tag == 'event_msg' and kind == 'task_started':
-            yield 'start', ''
+            yield 'start', '', ''
+        elif tag == 'response_item' and kind in SERVER_CALLS and 'call_id' not in payload:
+            return  # Run by the API, never approved, never answered by an output.
         elif tag == 'response_item' and kind.endswith('_call'):
-            yield 'open', text(payload.get('call_id'))
+            yield 'open', text(payload.get('call_id')), ''
         elif tag == 'response_item' and kind.endswith('_call_output'):
-            yield 'close', text(payload.get('call_id'))
+            yield 'close', text(payload.get('call_id')), ''
     elif tag == 'system' and entry.get('subtype') == 'turn_duration':
-        yield 'end', ''
+        yield 'end', '', ''
     elif tag in ('assistant', 'user'):
-        content = obj(entry.get('message')).get('content')
+        message = obj(entry.get('message'))
+        content = message.get('content')
         for part in content if isinstance(content, list) else ():
             if tag == 'assistant' and obj(part).get('type') == 'tool_use':
-                yield 'open', text(part.get('id'))
+                yield 'open', text(part.get('id')), text(message.get('id'))
             elif tag == 'user' and obj(part).get('type') == 'tool_result':
-                yield 'close', text(part.get('tool_use_id'))
+                yield 'close', text(part.get('tool_use_id')), ''
 
 
 def transcript_events(tool, block, turn):
@@ -217,33 +228,35 @@ def transcript_events(tool, block, turn):
         try:
             entry = json.loads(line)
         except (ValueError, RecursionError):
-            yield 'unknown', ''
+            yield 'unknown', '', ''
             continue
         if isinstance(entry, dict):
             yield from call_events(tool, entry, turn)
         else:
-            yield 'unknown', ''
+            yield 'unknown', '', ''
 
 
 def pending_calls(tool, before, turn, complete):
-    """A clipped window only becomes reliable after a turn boundary."""
-    pending = set()
-    for kind, key in transcript_events(tool, before, turn):
+    """Open call ID -> its message ID. A clipped window only becomes reliable
+    after a turn boundary."""
+    pending = {}
+    for kind, key, message in transcript_events(tool, before, turn):
         if kind in ('start', 'end'):
             pending.clear()
             complete = True
         elif not key:
             complete = False
         elif kind == 'open':
-            pending.add(key)
+            pending[key] = message
         else:
-            pending.discard(key)
-    return pending if complete else set()
+            pending.pop(key, None)
+    return pending if complete else {}
 
 
 def resolved(tool, path, offset, data):
-    """Without a request ID, all calls open at the wait must finish. Missing
-    evidence can cost an extra alert, but must not silence an unanswered wait."""
+    """Without a request ID, all calls open at the wait must finish, and no late
+    sibling from their message may follow. Missing evidence can cost an extra
+    alert, but must not silence an unanswered wait."""
     target = text(data.get('call_id' if tool == 'codex' else 'tool_use_id'))
     turn = data.get('turn_id')
     start = max(0, offset - TRANSCRIPT_WINDOW)
@@ -257,25 +270,53 @@ def resolved(tool, path, offset, data):
     if start and not target:
         # The first partial line could itself look like a boundary.
         before = before.partition(b'\n')[2]
-    pending = {target} if target else pending_calls(tool, before, turn, start == 0)
-    for kind, key in transcript_events(tool, after, turn):
+    if target:
+        for kind, key, _ in transcript_events(tool, after, turn):
+            if kind == 'end' or (kind == 'close' and key == target):
+                return True
+        return False
+    pending = pending_calls(tool, before, turn, start == 0)
+    batch = {message for message in pending.values() if message}
+    settled = False
+    for kind, key, message in transcript_events(tool, after, turn):
         if kind == 'end':
             return True
-        if not target and kind in ('open', 'unknown', 'start'):
+        if settled:
+            # Later work is no sign of a wait, except an opener of the waiting calls'
+            # own message written late: then it must finish too.
+            if kind == 'open' and message in batch:
+                settled, pending = False, {key: message} if key else {}
+        elif kind in ('open', 'unknown', 'start'):
             # An opener may have been flushed late. We cannot identify the wait.
             pending.clear()
-        if kind == 'close' and key in pending:
-            pending.remove(key)
-            if not pending:
-                return True
-    return False
+        elif kind == 'close' and key in pending:
+            del pending[key]
+            settled = not pending
+    return settled
+
+
+def wait_transcript(tool, data):
+    """The transcript that records the waiting call, or None to alert at once. A
+    hook in a Claude subagent names the main session's transcript, whose calls and
+    turn ends say nothing about the subagent's wait. Its own sits beside it, in
+    <session>/subagents/agent-<agent_id>.jsonl (seen live, Claude Code 2.1.346)."""
+    path, agent = data.get('transcript_path'), text(data.get('agent_id'))
+    if not agent:
+        return path
+    if text(data.get('agent_transcript_path')):
+        return data['agent_transcript_path']
+    safe = agent.isascii() and all(c.isalnum() or c in '_-' for c in agent)
+    if tool != 'claude' or not safe or not isinstance(path, str) or not path.endswith('.jsonl'):
+        return None
+    own = f'agent-{agent}.jsonl'
+    return path if Path(path).name == own else str(Path(path).with_suffix('') / 'subagents' / own)
 
 
 def resolved_while_held(tool, data):
     """Detaches, waits, then says whether the wait was resolved without you; the
     harness goes on to its approver at once. Measured before detaching, so a quick
     approval is not missed. A transcript that cannot be read is no reason to wait."""
-    path = data.get('transcript_path')
+    path = wait_transcript(tool, data)
     try:
         offset = os.path.getsize(path)
     except (OSError, TypeError):

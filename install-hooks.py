@@ -161,14 +161,30 @@ def merge_antigravity(config, remove):
                         flat_events=('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'))
 
 
+def json_indent(text):
+    """The file's own indentation, from its first indented member: a tab or spaces."""
+    match = re.search(r'^(\t| +)(?=")', text, re.MULTILINE)
+    return match.group(1) if match else 2
+
+
 def json_edit(merge):
-    """A text edit from a dict merge. No file and nothing to add stays no file."""
+    """A text edit from a dict merge. No file and nothing to add stays no file. A
+    rewrite keeps the file's indentation and writes its text as it is, not as
+    \\u escapes, except where it cannot be UTF-8 (an escaped lone surrogate)."""
     def edit(text, remove):
         original = config_edit.json_object(text)
         config = merge(copy.deepcopy(original), remove)
         if config == original:
             return text, None
-        return json.dumps(config, indent=2, allow_nan=False) + '\n', None
+        indent = json_indent(text)
+        try:
+            new = json.dumps(config, indent=indent, ensure_ascii=False, allow_nan=False)
+            new.encode('utf-8')
+        except UnicodeEncodeError:
+            new = json.dumps(config, indent=indent, allow_nan=False)
+        if config_edit.json_object(new) != config:
+            raise ValueError('edit would change more than our hooks; edit it by hand')
+        return new + '\n', None
     return edit
 
 
@@ -243,7 +259,8 @@ def main(argv):
             new, note = edit(old, remove)
             changed = config_edit.write(path, old, new, backups(), f'notify-{name}')
         except (OSError, ValueError) as error:
-            print(f'  notify: {name} NOT wired -- {path}: {error}; file left untouched', file=sys.stderr)
+            failure = 'NOT removed from' if remove else 'NOT wired into'
+            print(f'  notify: {name} {failure} {path}: {error}; file left untouched', file=sys.stderr)
             failed = True
             continue
         if note:

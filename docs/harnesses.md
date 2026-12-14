@@ -19,6 +19,25 @@ then sends the alert unless it sees the turn end. This can produce extra
 alerts, especially for large transcripts. The tests simulate parallel
 results, delayed writes and incomplete transcripts.
 
+Once the calls open at the offset have finished, later work in the window is
+no sign of a wait, except a Claude `tool_use` that carries the `message.id` of
+one of those calls: a sibling written late, which must finish too. Codex
+rollout items carry no message grouping, so there a late sibling written after
+the other calls' outputs would go unseen; that ordering has not been observed.
+Codex `web_search_call` and `image_generation_call` items without a `call_id`
+are run by the API, never approved, and are skipped.
+
+A hook that runs inside a Claude subagent carries `agent_id`, and its
+`transcript_path` names the main session's transcript, where the main thread's
+calls and turn ends say nothing about the subagent's wait. The hook then reads
+`agent_transcript_path` if the payload has one, or else the subagent's own
+transcript beside the main one, `<session>/subagents/agent-<agent_id>.jsonl`
+(the layout Claude Code 2.1.346 writes, with the same `tool_use` and
+`tool_result` lines and no `turn_duration`). Without a readable transcript it
+alerts at once. Not yet confirmed live: that Claude raises `Notification`
+for a background subagent's `permission_prompt` with `agent_id` (the docs say
+background subagents surface their prompts in the main session).
+
 ## Claude Code
 
 - Hooks: `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification`

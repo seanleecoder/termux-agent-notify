@@ -17,6 +17,7 @@ import time
 import tomllib
 import unittest
 from unittest import mock
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTIFY = ROOT / 'agent-notify.py'
@@ -164,6 +165,67 @@ class Notifier(Home):
                 self.assertEqual(len(argvs), count)
                 if count:
                     self.assertEqual(self.option(argvs[0], '--priority'), 'high')
+
+    def test_subagent_wait_settles_only_on_its_own_transcript(self):
+        """A subagent's prompt names the main transcript; the main thread's results
+        and turn end there must not settle it, only the subagent's own result."""
+        def line(role, part):
+            return json.dumps({'type': role, 'message': {'id': 'm1', 'content': [part]}}) + '\n'
+        use = lambda key: line('assistant', {'type': 'tool_use', 'id': key})
+        done = lambda key: line('user', {'type': 'tool_result', 'tool_use_id': key})
+        end = json.dumps({'type': 'system', 'subtype': 'turn_duration'}) + '\n'
+        cases = [('main thread moves on', True, False, 1), ('subagent call resolved', True, True, 0),
+                 ('no subagent transcript', False, False, 1)]
+        seconds = 1.0
+        for n, (label, exists, resolved, _) in enumerate(cases):
+            main = self.home / f'sub{n}.jsonl'
+            main.write_text(use('L'))
+            own = self.home / f'sub{n}' / 'subagents' / 'agent-a1.jsonl'
+            if exists:
+                own.parent.mkdir(parents=True)
+                own.write_text(use('X'))
+            self.hook('claude', 'notice', {'notification_type': 'permission_prompt', 'message': 'Approve Bash',
+                                           'session_id': f's{n}', 'cwd': f'/w/sub{n}', 'agent_id': 'a1',
+                                           'transcript_path': str(main)},
+                      AGENT_NOTIFY_SETTLE_SECONDS=str(seconds))
+            with main.open('a') as f:
+                f.write(done('L') + end)
+            if resolved:
+                with own.open('a') as f:
+                    f.write(done('X'))
+        time.sleep(seconds + 2)
+        for n, (label, _, _, count) in enumerate(cases):
+            with self.subTest(label):
+                self.assertEqual(len([a for a in self.sent() if self.option(a, '--title').endswith(f' · sub{n}')]), count)
+
+    def test_late_sibling_opener_keeps_the_wait_open(self):
+        """Once the calls open at the wait finish, later work is no sign of a wait,
+        but a late-written opener from their own message is."""
+        payload = {'notification_type': 'permission_prompt', 'message': 'Claude needs your permission to use Bash'}
+        def use(key, message):
+            return {'type': 'assistant', 'message': {'id': message, 'content': [{'type': 'tool_use', 'id': key}]}}
+        def done(key):
+            return {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': key}]}}
+        cases = [('late sibling', [use('A', 'm1')], [done('A'), use('B', 'm1')], 1),
+                 ('next message', [use('A', 'm1')], [done('A'), use('B', 'm2')], 0),
+                 ('late sibling resolved', [use('A', 'm1')], [done('A'), use('B', 'm1'), done('B')], 0)]
+        sent = self.settle([('claude', 'notice', payload, before, after) for _, before, after, _ in cases])
+        for (label, _, _, count), argvs in zip(cases, sent, strict=True):
+            with self.subTest(label):
+                self.assertEqual(len(argvs), count)
+
+    def test_codex_server_side_calls_do_not_hide_the_open_calls(self):
+        """A web search or image generation has no call_id and no output: it must not
+        make every later wait in the turn look unidentifiable."""
+        payload = {'tool_name': 'Bash', 'tool_input': {'command': 'ls'}}
+        item = lambda kind, **fields: {'type': 'response_item', 'payload': {'type': kind, **fields}}
+        before = [item('web_search_call', id='ws', status='completed'),
+                  item('image_generation_call', id='ig', status='completed'), item('custom_tool_call', call_id='A')]
+        cases = [('call resolved', [item('custom_tool_call_output', call_id='A')], 0), ('call still waiting', [], 1)]
+        sent = self.settle([('codex', 'permission', payload, before, after) for _, after, _ in cases])
+        for (label, _, count), argvs in zip(cases, sent, strict=True):
+            with self.subTest(label):
+                self.assertEqual(len(argvs), count)
 
     def test_grok_permission_is_not_held(self):
         # Grok's transcript ({role, message} lines, grok 2.0.13) has no tool results, and
@@ -529,6 +591,36 @@ class Notifier(Home):
         self.assertEqual([p.exists() for p in old], [False, False])
         self.assertEqual(len(list(state.glob('*.start'))), 1)
 
+    def test_prune_tolerates_markers_another_hook_removed(self):
+        """Two hooks may prune at once: a marker gone before stat or before unlink
+        is no error, and the rest are still pruned."""
+        prune = runpy.run_path(str(NOTIFY), run_name='prune_probe')['prune']
+        state = self.home / 'state'
+        state.mkdir()
+        gone_at_stat, gone_at_unlink, stale = (state / f'{name}.start' for name in ('a', 'b', 'c'))
+        for path in (gone_at_stat, gone_at_unlink, stale):
+            path.write_text('')
+            os.utime(path, (time.time() - 3 * 86400,) * 2)
+        scandir, unlink = os.scandir, os.unlink
+        class Listing:
+            """Lists the directory, then loses a marker to another hook."""
+            def __iter__(self):
+                with scandir(state) as entries:
+                    listed = list(entries)
+                gone_at_stat.unlink()
+                return iter(listed)
+            def __enter__(self):
+                return iter(self)
+            def __exit__(self, *exc):
+                pass
+        def racing_unlink(path):
+            if Path(path) == gone_at_unlink:
+                unlink(path)
+            unlink(path)
+        with mock.patch('os.scandir', lambda directory: Listing()), mock.patch('os.unlink', racing_unlink):
+            prune(state)
+        self.assertEqual(list(state.iterdir()), [])
+
     def test_payload_without_a_session_shares_no_marker(self):
         """A missing session id must not become one shared session (the string 'None')."""
         self.hook('antigravity', 'turn-start', {'invocationNum': 0})
@@ -689,9 +781,18 @@ class Notifier(Home):
                 expected = 'agent-notify-' if prefix is None else prefix
                 self.assertEqual(len(ids), 4)
                 for tag, tool in zip(ids, ('claude', 'codex', 'antigravity', 'grok')):
-                    self.assertRegex(tag, rf'\A{re.escape(expected)}{tool}-[0-9a-f]{{4}}\Z')
+                    self.assertRegex(tag, rf'\A{re.escape(expected)}{tool}-[0-9a-f]{{8}}\Z')
                     self.assertFalse(tag.isdigit())
                 self.assertEqual(len(set(ids)), 4)
+
+    def test_sessions_alike_in_16_bits_get_their_own_tags(self):
+        """Concurrent sessions of one tool must not replace each other's notifications."""
+        crc = lambda session: zlib.crc32(f'claude:{session}'.encode())
+        self.assertEqual(crc('s48') & 0xFFFF, crc('s302') & 0xFFFF)  # Probe: they collide in 16 bits.
+        for session in ('s48', 's302'):
+            self.hook('claude', 'notice', {'session_id': session})
+        first, second = (self.option(argv, '--id') for argv in self.sent())
+        self.assertNotEqual(first, second)
 
     def test_redact_sends_what_happened_without_its_text(self):
         payload = {'session_id': 's', 'cwd': '/src/secret-client'}
@@ -823,6 +924,19 @@ class Installer(Home):
         self.assertEqual(claude['hooks']['PreToolUse'][0]['matcher'], 'AskUserQuestion|ask_user_question')
         # No Grok hook file: consensus refuses a Grok turn while one is enabled.
         self.assertEqual(list((self.home / '.grok').iterdir()), [])
+
+    def test_rewrite_keeps_indentation_and_text(self):
+        """A changed settings file keeps its indentation, and its text is not turned
+        into \\u escapes, unless it cannot be UTF-8 (an escaped lone surrogate)."""
+        for label, value, written in [('unicode', 'Grüße 😀', '"Grüße 😀"'),
+                                      ('lone surrogate', '\ud800', r'"\ud800"')]:
+            with self.subTest(label):
+                self.claude.write_text('{\n    "greeting": ' + json.dumps(value) + '\n}\n', encoding='utf-8')
+                self.assertEqual(self.install().returncode, 0)
+                text = self.claude.read_text(encoding='utf-8')
+                self.assertIn('\n    "greeting": ' + written + ',\n', text)
+                self.assertIn('\n    "hooks": {\n        "UserPromptSubmit": [\n', text)
+                self.assertEqual(json.loads(text)['greeting'], value)
 
     def test_standalone_grok_install_without_claude(self):
         for detected in ('neither', 'directory', 'executable', 'custom-claude-dir'):
@@ -1016,7 +1130,7 @@ class Installer(Home):
                 with self.subTest(constant=constant, args=args):
                     result = self.install(*args)
                     self.assertEqual(result.returncode, 1)
-                    self.assertIn('claude NOT wired', result.stderr)
+                    self.assertIn('claude NOT removed from' if args else 'claude NOT wired into', result.stderr)
                     self.assertEqual(self.claude.read_text(), original)
                     self.assertFalse(self.backed_up('notify-claude-*'))
                     self.assertEqual('agent-notify' in json.loads(self.antigravity.read_text()), not args)
