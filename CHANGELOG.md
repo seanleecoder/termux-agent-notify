@@ -1,0 +1,47 @@
+# Changelog
+
+## 0.1.0
+
+First public release.
+
+- Termux notifications when Claude Code, Codex, Antigravity or Grok Build needs
+  you or finishes a turn of 30 seconds or more; Claude and Grok API errors at
+  once. One hook script, `agent-notify.py`, and an installer,
+  `install-hooks.py`, for each tool's user-level hooks.
+- The installer recognises its entries by their command, wherever the script
+  lives, and replaces them in one write per file. It leaves a matching Codex
+  `notify` in place, including comments and multiline formatting.
+- The installer refuses duplicate JSON keys and checks for concurrent edits
+  before backup and replacement. It saves private copies (0600) in
+  `$XDG_STATE_HOME/agent-notify/backups/`, which must belong to you and have
+  mode 0700.
+- `AGENT_NOTIFY_REDACT=1` sends what happened without its text.
+- Notification tags are `<prefix><tool>-<8 hex digits>` (`AGENT_NOTIFY_ID_PREFIX`,
+  default `agent-notify-`), never all digits. A notification shown under an
+  earlier 4-digit tag is not replaced by the next one after upgrading.
+- A Claude subagent's permission wait is settled only by the subagent's own
+  transcript, never by the main thread's calls or turn end.
+- Claude keeps the original start across new prompts during background work
+  and reports the total duration when the work finishes.
+- After the first pause, Claude and Grok also report long turns while only
+  shells or monitors remain and no one-shot Grok wake is pending.
+- When several late Claude calls from the same message overlap after the
+  original calls finish, the wait clears once all their results arrive.
+- The installer keeps a JSON file's indentation and writes its text without
+  `\u` escapes when it rewrites it, and says `NOT removed from` when
+  `--remove` refuses a file.
+- An ID-less Claude permission wait checks subagent calls back to the last
+  startup or resume, so a queued prompt doesn't expire after ten minutes.
+- Claude's `SessionStart` (startup, resume) drops a run's parked start, so the
+  first turn after a restart reports its own duration. Rerun the installer to
+  wire it.
+- A Codex permission wait follows the call whose arguments hold the waiting
+  command; without one clear match, a later Codex call keeps the wait open.
+  The preview joins command arguments instead of showing just the program.
+- Deeply nested arguments no longer exhaust the hook's call stack.
+- A review-shaped Codex `Stop` whose delivery fails leaves the report and
+  the original turn start to the `notify` that follows.
+- Durations that are negative, infinite or not a number fall back to their
+  defaults.
+- A tap opens Termux in the Android user the hook runs in, not always user 0.
+- `lib/procgroup.py` is agent-check's, copied unchanged at v0.1.0-2-g8f019f9.

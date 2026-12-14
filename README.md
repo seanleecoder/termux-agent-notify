@@ -1,0 +1,194 @@
+# agent-notify
+
+Android notifications from Termux when Claude Code, Codex, Antigravity or Grok
+Build **needs you** or **finishes a turn** that ran 30 seconds or longer.
+One hook script, wired into each tool's user-level hooks. Python standard
+library only.
+
+```
+Claude needs you · my-project        Claude needs your permission to use Bash
+Codex finished · api                 after 4m: All tests pass.
+Grok stopped with an error · web     rate_limit: 529 overloaded
+```
+
+This is an unofficial tool, not affiliated with or endorsed by Anthropic,
+OpenAI, Google or xAI. Claude Code, Codex, Antigravity, Gemini and Grok are
+trademarks of their owners.
+
+## Privacy and the lock screen
+
+Read this before you install. A notification can show:
+
+- the agent's last message, when a turn finishes;
+- the question it asks you;
+- the tool and command waiting for approval, **with its arguments**, which can
+  contain paths, hostnames or secrets;
+- the API error text when a turn fails;
+- the project directory's name, in the title.
+
+Text is clipped to 140 characters and otherwise sent as it is, not redacted.
+Android shows notifications on the lock screen unless you tell it not to, and
+may copy them to a paired watch or keep them in notification history.
+
+- To keep the text off the lock screen, turn on Android's **hide sensitive
+  content** for lock-screen notifications (system-wide, or for Termux:API in its
+  app notification settings).
+- To keep it out of notifications altogether, set `AGENT_NOTIFY_REDACT=1` in the
+  environment the agents run in. Notifications then say only what happened:
+  "Needs approval", "Has a question", "Waiting for you", "See the session." or
+  "after 2m", with no project name.
+
+## Requirements
+
+- Android with [Termux](https://termux.dev) and the **Termux:API** app. Install
+  both from the same source (for example both from F-Droid): apps from
+  different sources are signed differently and cannot talk to each other.
+  Allow notifications for Termux:API.
+- `pkg install python termux-api git`. Python 3.11 or later.
+- Any of `claude`, `codex`, `agy`, `grok`. Each is optional; a tool the
+  installer does not find is skipped. Setup detects `agy` on `PATH` even
+  before its first launch.
+- For a tap to open Termux: Android's **Display over other apps** permission
+  for Termux (Settings → Apps → Termux). Without it the tap does nothing, and
+  no error says so.
+
+## Setup
+
+```sh
+git clone https://github.com/seanleecoder/termux-agent-notify ~/termux-agent-notify
+python3 -I ~/termux-agent-notify/install-hooks.py
+```
+
+Then open `codex` once and accept its hooks review: Codex runs new or changed
+hooks only after you approve them.
+
+The installer edits only user-level files, and only its own entries:
+
+| | File | Needs you | Finished |
+|---|---|---|---|
+| Claude Code | `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`) | permission prompt, `AskUserQuestion`, MCP input | `Stop`; `StopFailure` errors too; `SessionStart` (startup, resume) drops a stale run's start |
+| Codex | `~/.codex/hooks.json`, `config.toml` (or `$CODEX_HOME`) | `PermissionRequest`, `request_user_input` | `Stop`; `/review` via `notify` in `config.toml` |
+| Antigravity | `~/.gemini/config/hooks.json` | `ask_question` only: its hooks have no permission event | `Stop`; errors too, cancels never |
+| Grok Build | runs the Claude file's hooks | permission prompt, `ask_user_question` | `Stop`; `StopFailure` errors too, cancels never |
+
+- It recognises its entries by their command (`python3 … agent-notify.py
+  <tool> <event>`), wherever the script lives. Re-running it after you move
+  the checkout replaces the old entries in the same write that adds the new
+  ones. Every other hook is left alone.
+- The installer refuses invalid JSON or TOML and repeated JSON keys at any
+  depth. If you pasted two lists under the same event, combine them first.
+- Before changing an existing file it saves a private copy (mode 0600) in
+  `$XDG_STATE_HOME/agent-notify/backups/` (default
+  `~/.local/state/agent-notify/backups/`). That directory must belong to you
+  and have mode 0700. If it doesn't, the installer refuses the edit and
+  leaves the directory permissions alone.
+- The installer checks for changes before backup and again just before
+  replacing the file. If it detects another save, rerun setup or removal
+  after the other writer finishes. Avoid simultaneous edits because a save
+  between the last check and replacement can still be lost.
+- `install-hooks.py --remove` takes the hooks out again. It checks both the
+  configured and default Claude settings files even after Grok is uninstalled.
+- Codex: the installer sets the top-level `notify` in `config.toml` only where
+  you have none. A `notify` of your own is left alone, and then `/review` does
+  not notify. The installer can update its own command even if a TOML
+  formatter wraps the array across lines. If the command already matches,
+  setup leaves the file and its formatting alone.
+- Grok Build runs the hooks in `~/.claude/settings.json` (its
+  `[compat.claude] hooks`, on by default), so the installer wires that file even
+  without Claude, when it finds `~/.grok` or `grok` on PATH. When Claude's
+  `CLAUDE_CONFIG_DIR` points elsewhere, both files are wired. Grok's runs are
+  titled "Grok". The installer never writes Grok's own hook files. With
+  `[compat.claude] hooks = false`, Grok sends no notifications.
+
+## Behaviour
+
+- A turn that ends in under 30 seconds stays quiet; you were probably watching.
+  Claude's and Grok's API errors (`StopFailure`) alert at once, however short
+  the turn. An Antigravity turn that ends in an error reports it, after the
+  same 30 seconds. A turn you cancelled in Antigravity stays quiet.
+- Claude and Grok stay quiet the first time a turn ends with background
+  work in flight. When the work finishes, you get the total duration
+  ("after 2h00m in total"), even if you submitted more prompts meanwhile.
+  If only shells or monitors remain, later turns that reach the threshold
+  also report their own duration ("after 2m (background work continues)").
+  This way a dev server can't silence every later turn. A pending one-shot
+  Grok wake keeps those turns quiet.
+- When Claude starts or resumes a session, it drops the previous run's
+  timer so the next turn reports its own duration. Rerun the installer once
+  after upgrading to wire that `SessionStart` hook. A Grok run left unfinished
+  that way still reports its old start once, and is pruned after 2 days.
+- A **permission** wait from Claude or Codex is held for 20 seconds while
+  automatic approval runs. The alert is dropped if the turn ends or the
+  transcript confirms the waiting call finished. When the hook has no call
+  ID, all calls open at the start of the wait must finish. Incomplete
+  transcripts can mean an extra alert. Claude raises a background subagent's
+  prompt without naming the subagent, so an ID-less Claude wait is also sent
+  while a subagent from this session has a call open, even after a long
+  wait. Codex sends no call ID, so its wait follows the call whose arguments
+  hold the waiting command. Without one clear match, any later Codex call
+  keeps the wait open until it finishes. Grok's waits are sent at once.
+  See [docs/harnesses.md](docs/harnesses.md).
+- Each session has one notification: "finished" replaces that session's
+  "needs you".
+- Tapping a notification opens Termux, in the Android user or work profile
+  the agent runs in. Termux cannot be told which session to show, so run the agent inside tmux to land on it: the tap switches tmux to the
+  agent's pane first.
+- A hook never fails the agent's turn: every error exits 0, and Antigravity
+  always gets a JSON reply. If Antigravity sends a question without a
+  recognizable tool name, the hook cannot safely allow it and the question
+  may be denied. A stuck `termux-notification` is
+  killed after 5 seconds, with its process group.
+
+## Configuration
+
+All are environment variables of the agent's process:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENT_NOTIFY` | `1` | `0` silences every notification |
+| `AGENT_NOTIFY_MIN_SECONDS` | `30` | how long a turn must run before its end notifies |
+| `AGENT_NOTIFY_SETTLE_SECONDS` | `20` | how long a permission wait is held |
+| `AGENT_NOTIFY_REDACT` | unset | `1` sends what happened without its text (see Privacy) |
+| `AGENT_NOTIFY_ID_PREFIX` | `agent-notify-` | prefix of the notification tags |
+
+A duration that is negative, infinite or not a number counts as its default.
+
+Termux:API uses a notification's `--id` as an Android tag, and a notification
+with the same tag replaces the earlier one. Tags here are
+`<prefix><tool>-<8 hex digits>`, for example `agent-notify-claude-1a2b3c4d`. They
+always contain the tool's name, so they never equal a numeric id another
+script uses.
+
+Scheduled or headless runs that should stay silent can set `AGENT_NOTIFY=0`,
+or turn hooks off in the tool itself (Claude's `disableAllHooks`).
+
+## Files
+
+- `agent-notify.py`: the hook. Turn timers, Claude session timestamps and
+  Codex delivery markers live in `$XDG_STATE_HOME/agent-notify/`; entries
+  older than two days are pruned.
+- `install-hooks.py`: the installer.
+- `lib/config_edit.py`: safe edits of the harnesses' JSON and TOML files.
+- `lib/procgroup.py`: bounded process-group runs, copied from
+  [agent-check](https://github.com/seanleecoder/agent-check).
+
+How each harness's hooks behave, and what was verified live, is in
+[docs/harnesses.md](docs/harnesses.md).
+
+## Tests
+
+```sh
+python3 -B -m unittest discover -s tests
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## See also
+
+[termux-ai-usages](https://github.com/seanleecoder/termux-ai-usages) shows the
+same four CLIs' plan usage in one ongoing notification, with matching status
+lines. The two are independent: install either or both, in any order.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
