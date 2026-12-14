@@ -19,6 +19,7 @@ grok 2.0.13). Grok has no hook file of its own (see install-hooks.py).
     question       the agent asked you something (tool arguments hold the question)
     permission     a tool call waits for approval (Codex)
     notice         the harness's own message says why it waits (Claude)
+    session-start  Claude started or resumed a session: a parked start is stale
 
 The hook's JSON arrives on stdin; fields() maps each harness's names once.
 install-hooks.py writes the wiring, so the event already says what happened.
@@ -46,6 +47,7 @@ waiting, and its transcript has no tool results to settle on (see
 docs/harnesses.md).
 """
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -53,7 +55,7 @@ import time
 import zlib
 
 NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity', 'grok': 'Grok'}
-EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice')
+EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice', 'session-start')
 ENDS = ('turn-end', 'turn-complete')
 # Termux:API hands --id to Android as the notification's tag (with int id 0), and
 # a tag replaces the notification that had it, whatever its group. Every tag here
@@ -67,6 +69,15 @@ SETTLE_SECONDS = 20
 SERVER_CALLS = ('web_search_call', 'image_generation_call')
 # Bound the transcript bytes examined on each side of a permission event.
 TRANSCRIPT_WINDOW = 1024 * 1024
+# A background subagent's permission prompt names neither the subagent nor its
+# call (seen live, Claude Code 2.1.346). Subagent transcripts changed this
+# recently may hold that call; more of them than the limit, or one larger than
+# the bound, cannot be checked, and the wait is sent.
+SUBAGENT_RECENT = 600
+SUBAGENT_LIMIT = 16
+SUBAGENT_BYTES = 4 * 1024 * 1024
+# A Codex command shorter than this is too common to tell its call apart.
+NEEDLE_MIN = 8
 
 
 def fields(tool, data):
@@ -181,10 +192,13 @@ def settles(event, data):
 
 
 def env_seconds(name, default):
+    """A duration from the environment; the default for one that is malformed,
+    negative or not finite (inf cannot be slept, nan compares false)."""
     try:
-        return float(os.environ.get(name, default))
+        value = float(os.environ.get(name, default))
     except ValueError:
         return float(default)
+    return value if math.isfinite(value) and value >= 0 else float(default)
 
 
 def obj(value):
@@ -239,8 +253,8 @@ def transcript_events(tool, block, turn):
 
 
 def pending_calls(tool, before, turn, complete):
-    """Open call ID -> its message ID. A clipped window only becomes reliable
-    after a turn boundary."""
+    """Open call ID -> its message ID, or None when a call cannot be identified. A
+    clipped window only becomes reliable after a turn boundary."""
     pending = {}
     for kind, key, message in transcript_events(tool, before, turn):
         if kind in ('start', 'end'):
@@ -252,7 +266,68 @@ def pending_calls(tool, before, turn, complete):
             pending[key] = message
         else:
             pending.pop(key, None)
-    return pending if complete else {}
+    return pending if complete else None
+
+
+def codex_needle(data):
+    """The waiting command from a Codex PermissionRequest's tool_input (0.177.3
+    sends no call ID), or '' when it is too short to tell one call from another."""
+    value = obj(data.get('tool_input')).get('command')
+    if isinstance(value, list) and value and all(isinstance(part, str) for part in value):
+        value = ' '.join(value)
+    value = text(value)
+    return value if len(value) >= NEEDLE_MIN else ''
+
+
+def strings(value):
+    """Every string in a JSON value, JSON text inside a string decoded too, and a
+    list of strings also joined as one argv."""
+    if isinstance(value, str):
+        yield value
+        try:
+            inner = json.loads(value)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(inner, str):
+            yield from strings(inner)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        if value and all(isinstance(part, str) for part in value):
+            yield ' '.join(value)
+        for item in value:
+            yield from strings(item)
+
+
+def codex_openers(block, turn):
+    """(call ID, call fields) for each Codex call this turn opened in block."""
+    for line in block.splitlines():
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        payload = obj(obj(entry).get('payload'))
+        other = payload.get('turn_id') or obj(entry).get('turn_id')
+        key, kind = text(payload.get('call_id')), text(payload.get('type'))
+        if obj(entry).get('type') != 'response_item' or not kind.endswith('_call') or not key:
+            continue
+        if not (turn and other and turn != other):
+            yield key, {name: value for name, value in payload.items()
+                        if name not in ('type', 'call_id', 'id', 'status', 'turn_id')}
+
+
+def codex_waiting_call(data, before, after, pending, turn):
+    """The one call whose arguments hold the waiting command: among the calls open
+    at the wait (known only from a complete history) and those opened since. A call
+    that finished before the wait is not it. '' when none or several match."""
+    needle = codex_needle(data)
+    if not needle or pending is None:
+        return ''
+    matches = {key for block, open_only in ((before, True), (after, False))
+               for key, fields in codex_openers(block, turn)
+               if (not open_only or key in pending) and any(needle in found for found in strings(fields))}
+    return matches.pop() if len(matches) == 1 else ''
 
 
 def resolved(tool, path, offset, data):
@@ -272,12 +347,17 @@ def resolved(tool, path, offset, data):
     if start and not target:
         # The first partial line could itself look like a boundary.
         before = before.partition(b'\n')[2]
+    pending = None
+    if not target:
+        pending = pending_calls(tool, before, turn, start == 0)
+        if tool == 'codex':
+            target = codex_waiting_call(data, before, after, pending, turn)
     if target:
         for kind, key, _ in transcript_events(tool, after, turn):
             if kind == 'end' or (kind == 'close' and key == target):
                 return True
         return False
-    pending = pending_calls(tool, before, turn, start == 0)
+    pending = pending or {}
     batch = {message for message in pending.values() if message}
     settled = False
     tracking_siblings = False
@@ -286,11 +366,12 @@ def resolved(tool, path, offset, data):
             return True
         if settled:
             # Later work is no sign of a wait, except an opener of the waiting calls'
-            # own message written late: then it must finish too.
-            if kind == 'open' and message in batch:
+            # own message written late: then it must finish too. Codex items carry
+            # no message ID, so any later Codex call might be the waiting one.
+            if kind == 'open' and (message in batch or tool == 'codex'):
                 tracking_siblings = True
                 settled, pending = False, {key: message} if key else {}
-        elif tracking_siblings and pending and kind == 'open' and key and message in batch:
+        elif tracking_siblings and pending and kind == 'open' and key and (message in batch or tool == 'codex'):
             # Siblings can overlap. Never restart tracking once evidence was lost.
             pending[key] = message
         elif kind in ('open', 'unknown', 'start'):
@@ -330,7 +411,49 @@ def resolved_while_held(tool, data):
         return False
     detach()
     time.sleep(max(0.0, env_seconds('AGENT_NOTIFY_SETTLE_SECONDS', SETTLE_SECONDS)))
-    return resolved(tool, path, offset, data)
+    return resolved(tool, path, offset, data) and subagents_idle(tool, data)
+
+
+def subagents_idle(tool, data):
+    """Whether no recently active subagent of the session may be the one waiting.
+    Claude raises a background subagent's permission prompt in the main session
+    without agent_id (seen live, 2.1.346), so the main thread's progress cannot
+    settle an ID-less wait while a subagent has a call open. Uncertainty sends it."""
+    path = data.get('transcript_path')
+    if tool != 'claude' or text(data.get('agent_id')) or text(data.get('tool_use_id')):
+        return True
+    if not isinstance(path, str) or not path.endswith('.jsonl'):
+        return True
+    cutoff = time.time() - SUBAGENT_RECENT
+    recent = []
+    try:
+        with os.scandir(Path(path).with_suffix('') / 'subagents') as entries:
+            for entry in entries:
+                if not (entry.name.startswith('agent-') and entry.name.endswith('.jsonl')):
+                    continue
+                try:
+                    if entry.stat().st_mtime >= cutoff:
+                        recent.append(entry.path)
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if len(recent) > SUBAGENT_LIMIT:
+        return False
+    for name in recent:
+        try:
+            with open(name, 'rb') as transcript:
+                block = transcript.read(SUBAGENT_BYTES + 1)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        # Read whole: a subagent transcript has no turn boundary to start from.
+        if len(block) > SUBAGENT_BYTES or pending_calls(tool, block, None, True) != {}:
+            return False
+    return True
 
 
 def text(value):
@@ -449,7 +572,9 @@ def tap_action(which):
     am = which('am')
     if not am:
         return []
-    commands = [join([am, 'start', '--user', '0', '-n', 'com.termux/com.termux.app.TermuxActivity'])]
+    # Android numbers users by uid range: a work profile's Termux is not user 0.
+    user = str(os.getuid() // 100000)
+    commands = [join([am, 'start', '--user', user, '-n', 'com.termux/com.termux.app.TermuxActivity'])]
     socket, pane = os.environ.get('TMUX', '').split(',')[0], os.environ.get('TMUX_PANE')
     if socket and pane and (tmux := which('tmux')):
         commands.insert(0, join([tmux, '-S', socket, 'switch-client', '-t', pane]))
@@ -513,6 +638,16 @@ def main(argv, data):
     stop_failure = (event == 'turn-end' and tool in ('claude', 'grok')
                     and data.get('hook_event_name') == 'StopFailure')
     active, paused = start_markers(tool, key, data)
+    if event == 'session-start':
+        # A Claude startup or resume is a new process: the last one's background
+        # work was stopped, or moved on under a forked session ID (seen live,
+        # 2.1.346), so nothing will finish the parked run. Compaction keeps that
+        # work running; a subagent's start is not the session's. Grok reopens a
+        # session its background service may still be running, so it keeps its park.
+        if tool == 'claude' and key and data.get('source') in ('startup', 'resume') and not text(data.get('agent_id')):
+            for path in (active, paused):
+                path.unlink(missing_ok=True)
+        return
     if event == 'turn-start':
         # Grok's auto-wakes run UserPromptSubmit too (hooks guide), and nothing in it
         # tells them from a typed prompt: a parked start stays until a Stop reports it.
@@ -540,6 +675,7 @@ def main(argv, data):
                     pass  # A wake without a submit has no start of its own.
             return
     review = review_of(data) if tool == 'codex' and event in ENDS else None
+    stopped = None  # This Stop's word to the notify that follows it.
     if event == 'turn-complete':
         # Codex's notify follows Stop for every turn: only a review, which gets no
         # Stop, is ours -- unless Stop already reported a review-shaped answer.
@@ -548,7 +684,10 @@ def main(argv, data):
     elif review:
         # A normal turn whose answer looks like a review (`codex exec --output-schema`):
         # leave word for the notify that follows, so the turn is reported once.
-        put(marker(tool, key, 'stopped'))
+        # Written before delivery, so a notify that starts meanwhile stays quiet.
+        stopped = marker(tool, key, 'stopped')
+        if stopped:
+            put(stopped)
     # Consume matched starts even when silenced. A failure leaves a parked start: its
     # payload does not list pending work, and another wake may still finish the run.
     seconds, total = None, False
@@ -564,7 +703,16 @@ def main(argv, data):
         return
     note = message(tool, event, data, project, name, args, seconds,
                    review if event == 'turn-complete' else None, stop_failure=stop_failure, total=total)
-    if note and not send(tool, session, *note):
+    if not note:
+        return
+    delivered = False
+    try:
+        delivered = send(tool, session, *note)
+    finally:
+        if not delivered:
+            # Failed or cancelled: the notify that follows may still report the turn.
+            take(stopped)
+    if not delivered:
         print('agent-notify: no notification was delivered', file=sys.stderr)
 
 

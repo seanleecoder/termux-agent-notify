@@ -26,8 +26,18 @@ result before the hook drops the alert. If an unknown call makes tracking
 uncertain while a sibling is pending, later siblings cannot clear the wait
 on their own.
 
-Codex rollout items carry no message grouping. A late sibling written after
-the other calls' outputs would go unseen. That ordering has not been observed.
+Codex rollout items carry no message grouping, and Codex 0.177.3's
+`PermissionRequest` input has no call ID: its schema (`permission-request.command.input`,
+in the binary) has `tool_name`, `tool_input`, `turn_id` and an optional
+`agent_id`, and no other fields. The hook therefore looks for the waiting
+command, `tool_input.command` of 8 characters or more, among the calls open at
+the wait (from a complete history) and those opened since. It looks in their
+arguments, JSON-decoded, or in a code-mode call's input. Exactly one match
+becomes the call that must finish. Without one, any Codex call opened after the
+open calls finish reopens the wait until it finishes too. That can cost an
+extra alert when the next call outlasts the hold. A call written after the
+others' outputs has not been observed for a waiting command, but would no
+longer go unseen.
 Codex `web_search_call` and `image_generation_call` items without a `call_id`
 are run by the API, never approved, and are skipped.
 
@@ -38,13 +48,22 @@ calls and turn ends say nothing about the subagent's wait. The hook then reads
 transcript beside the main one, `<session>/subagents/agent-<agent_id>.jsonl`
 (the layout Claude Code 2.1.346 writes, with the same `tool_use` and
 `tool_result` lines and no `turn_duration`). Without a readable transcript it
-alerts at once. Not yet confirmed live: that Claude raises `Notification`
-for a background subagent's `permission_prompt` with `agent_id` (the docs say
-background subagents surface their prompts in the main session).
+alerts at once.
+
+A background subagent's prompt is different. In a live trial (Claude Code
+2.1.346, manual mode), its `permission_prompt` `Notification` carried no
+`agent_id` and no `tool_use_id`, only "Claude needs your permission". Its
+`PermissionRequest` did carry `agent_id`. The main thread's turn end then fell
+inside the hold, 14.2 s after the alert, and would have settled the wait. So an
+ID-less Claude wait settles only if, in addition, every subagent transcript
+changed in the last 10 minutes has no call open. It reads each one whole.
+More than 16 of them, one over 4 MiB, an unparsable line or a directory it
+cannot read keeps the alert. A background subagent running a long call can
+cost an extra alert on a main-thread wait.
 
 ## Claude Code
 
-- Hooks: `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification`
+- Hooks: `SessionStart` (`startup|resume`), `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification`
   (`permission_prompt|elicitation_dialog`) and `PreToolUse`
   (`AskUserQuestion|ask_user_question`) in the user-level settings file.
 - `StopFailure` runs instead of `Stop` when an API error ends the turn. Its
@@ -56,6 +75,14 @@ background subagents surface their prompts in the main session).
   The hook saves the earliest start separately across pauses and new prompts.
   The first normal `Stop` with no work left reports the total duration once.
   A `StopFailure` alerts immediately and leaves the saved start for a later wake.
+- `SessionStart` (matcher `startup|resume`) drops that saved start. In a live
+  trial (2.1.346), `/exit` with a background task asks to stop it, or to move
+  the session to the background. The second continues under a new session ID
+  (`SessionStart` source `fork`) in a transient daemon. Either way the old
+  session ID's run is over. `--resume` keeps the ID with source `resume`.
+  `/compact` sends `compact` and the task keeps running, so it keeps the start.
+  `claude attach` to a background session fires no `SessionStart`. A forked
+  run's own end has no saved start and reports "Turn finished".
 - A `permission_prompt` can arrive while auto mode is deciding. In isolated
   manual permission trials with Claude Code 2.1.346, the notification had no
   call ID. The transcript already showed one open `tool_use` in the serial
@@ -141,6 +168,11 @@ background subagents surface their prompts in the main session).
   a parked start, because the hooks guide says auto-wakes run
   `UserPromptSubmit` too. The cost: a short prompt typed while a run is parked
   reports the whole run once.
+- The Claude file's `SessionStart` hook never runs for Grok. Grok's start
+  sources are `new` and `load`, which never match Claude's `startup|resume`
+  (Grok hooks guide), and its background service can keep a reopened session's
+  work running. A Grok run left parked when its work dies is reported "in
+  total" by the next turn that ends, or pruned after 2 days.
 - `StopFailure` can arrive after the next prompt started; each timer is keyed
   by session and `promptId`, so a late failure leaves the next prompt's timer
   alone.
@@ -158,3 +190,6 @@ background subagents surface their prompts in the main session).
   action is absolute. Termux 0.119 has no intent that selects an existing
   session. Android 17 drops the launch unless Termux may display over other
   apps, yet `am` exits 0 (verified live with the permission off and on).
+- The tap starts Termux with `--user <uid / 100000>`, Android's user number
+  for the hook's own uid, so a work profile's Termux opens its own app. Only
+  user 0 has been tried live; a work profile or secondary user has not.

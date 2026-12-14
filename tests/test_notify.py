@@ -141,7 +141,8 @@ class Notifier(Home):
             clipped = {'type': 'attachment', 'padding': '.' * (1024 * 1024)}
             for label, before, after, extra, count in [
                 ('noise', [b, done_b, a], [], {}, 1),
-                ('serial', [b, end, a], [done_a, b], {}, 0),
+                # Codex items have no message ID: the later call may be the waiting one.
+                ('serial', [b, end, a], [done_a, b], {}, 1 if tool == 'codex' else 0),
                 ('parallel', [a, b], [done_b], {}, 1),
                 ('both resolved', [a, b], [done_b, done_a], {}, 0),
                 ('other id', [], [done_b], {field: 'A'}, 1),
@@ -220,6 +221,73 @@ class Notifier(Home):
             with self.subTest(label):
                 self.assertEqual(len(argvs), count)
 
+    def test_background_subagent_wait_is_not_settled_by_the_main_thread(self):
+        """Claude raises a background subagent's permission prompt without agent_id
+        (seen live, 2.1.346): the main thread finishing must not drop it while a
+        recently active subagent has a call open, or cannot be checked."""
+        def line(role, part):
+            return json.dumps({'type': role, 'message': {'id': 'm1', 'content': [part]}}) + '\n'
+        use = lambda key: line('assistant', {'type': 'tool_use', 'id': key})
+        done = lambda key: line('user', {'type': 'tool_result', 'tool_use_id': key})
+        end = json.dumps({'type': 'system', 'subtype': 'turn_duration'}) + '\n'
+        big = json.dumps({'type': 'attachment', 'padding': '.' * (4 * 1024 * 1024)}) + '\n'
+        locked = 1 if os.geteuid() != 0 else 0  # Root reads a mode-0 directory.
+        cases = [('subagent call open', use('X'), '', None, 1),
+                 ('subagent call answered', use('X'), done('X'), None, 0),
+                 ('late-flushed opener', use('Y') + done('Y'), use('Z'), None, 1),
+                 ('subagent idle for long', use('X'), '', 'old', 0),
+                 ('no subagents', None, '', None, 0),
+                 ('history too large to read', big + use('Y') + done('Y'), '', None, 1),
+                 ('subagents unreadable', use('Y') + done('Y'), '', 'locked', locked)]
+        seconds = 1.0
+        for n, (label, initial, appended, mode, _) in enumerate(cases):
+            main = self.home / f'bg{n}.jsonl'
+            main.write_text(use('L'))
+            own = self.home / f'bg{n}' / 'subagents' / 'agent-a1.jsonl'
+            if initial is not None:
+                own.parent.mkdir(parents=True)
+                own.write_text(initial)
+                if mode == 'old':
+                    os.utime(own, (time.time() - 3600,) * 2)
+            self.hook('claude', 'notice', {'notification_type': 'permission_prompt', 'message': 'Claude needs your permission',
+                                           'session_id': f'b{n}', 'cwd': f'/w/bg{n}', 'transcript_path': str(main)},
+                      AGENT_NOTIFY_SETTLE_SECONDS=str(seconds))
+            with main.open('a') as f:  # The main thread finishes during the hold.
+                f.write(done('L') + end)
+            if appended:
+                with own.open('a') as f:
+                    f.write(appended)
+            if mode == 'locked':
+                own.parent.chmod(0)
+                self.addCleanup(own.parent.chmod, 0o700)
+        time.sleep(seconds + 2)
+        for n, (label, _, _, _, count) in enumerate(cases):
+            with self.subTest(label):
+                self.assertEqual(len([a for a in self.sent() if self.option(a, '--title').endswith(f' · bg{n}')]), count)
+
+    def test_codex_wait_is_matched_by_its_command(self):
+        """Codex sends no call ID with a permission request (0.177.3): the call whose
+        arguments hold the waiting command must finish, wherever its opener lands."""
+        command = 'pytest -q tests/test_build.py'
+        payload = {'tool_name': 'Bash', 'tool_input': {'command': command}}
+        def call(key, cmd='', kind='function_call', closed=False):
+            if closed:
+                return {'type': 'response_item', 'payload': {'type': f'{kind}_output', 'call_id': key}}
+            fields = ({'arguments': json.dumps({'cmd': cmd})} if kind == 'function_call'
+                      else {'input': f'await exec({json.dumps(cmd)})'})
+            return {'type': 'response_item', 'payload': {'type': kind, 'call_id': key, **fields}}
+        a, b, c = call('A', 'make build-all'), call('B', command), call('C', 'git status --short')
+        done = lambda key: call(key, closed=True)
+        cases = [('waiting call opened late', [a], [done('A'), b], 1),
+                 ('late waiting call finished', [a], [done('A'), b, done('B')], 0),
+                 ('matched call finished, unrelated call running', [a, b], [done('B'), c], 0),
+                 ('same command finished before the wait', [b, done('B'), a], [done('A'), c, done('C')], 0),
+                 ('code-mode call holds the command', [a], [done('A'), call('D', command, 'custom_tool_call')], 1)]
+        sent = self.settle([('codex', 'permission', payload, before, after) for _, before, after, _ in cases])
+        for (label, _, _, count), argvs in zip(cases, sent, strict=True):
+            with self.subTest(label):
+                self.assertEqual(len(argvs), count)
+
     def test_codex_server_side_calls_do_not_hide_the_open_calls(self):
         """A web search or image generation has no call_id and no output: it must not
         make every later wait in the turn look unidentifiable."""
@@ -279,8 +347,16 @@ class Notifier(Home):
         shell = shutil.which('dash') or shutil.which('sh')
         for action in (plain, in_tmux):
             subprocess.run([shell, '-c', action], env={'NOTIFY_LOG': str(self.log)}, check=True, timeout=20)
-        opened = ['start', '--user', '0', '-n', 'com.termux/com.termux.app.TermuxActivity']
+        opened = ['start', '--user', str(os.getuid() // 100000), '-n', 'com.termux/com.termux.app.TermuxActivity']
         self.assertEqual(self.sent(), [opened, ['-S', '/run/tmux/default', 'switch-client', '-t', '%7'], opened])
+
+    def test_tap_opens_termux_in_the_hooks_own_android_user(self):
+        tap_action = runpy.run_path(str(NOTIFY), run_name='probe')['tap_action']
+        for uid, user in ((10234, '0'), (1010234, '10')):  # Owner, then a work profile.
+            with self.subTest(uid=uid), mock.patch('os.getuid', return_value=uid), \
+                    mock.patch.dict(os.environ, {'TMUX': '', 'TMUX_PANE': ''}):
+                action = tap_action(lambda name: f'/bin/{name}')[1]
+                self.assertIn(f'/bin/am start --user {user} -n com.termux/', action)
 
     def test_codex_permission_and_question_details(self):
         self.hook('codex', 'permission', {'session_id': 's', 'cwd': '/w/head', 'hook_event_name': 'PermissionRequest',
@@ -299,6 +375,20 @@ class Notifier(Home):
         self.assertEqual(self.sent(), [])
         self.hook('claude', 'turn-start', start)
         self.hook('claude', 'turn-end', start, AGENT_NOTIFY_MIN_SECONDS='0')
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_unusable_durations_fall_back_to_the_defaults(self):
+        env_seconds = runpy.run_path(str(NOTIFY), run_name='probe')['env_seconds']
+        for value, expected in [('inf', 20.0), ('-inf', 20.0), ('nan', 20.0), ('-5', 20.0), ('soon', 20.0),
+                                ('0', 0.0), ('12.5', 12.5)]:
+            with self.subTest(value), mock.patch.dict(os.environ, {'AGENT_NOTIFY_SETTLE_SECONDS': value}):
+                self.assertEqual(env_seconds('AGENT_NOTIFY_SETTLE_SECONDS', 20), expected)
+        start = {'session_id': 's1', 'cwd': '/p'}
+        self.hook('claude', 'turn-start', start)
+        self.hook('claude', 'turn-end', start, AGENT_NOTIFY_MIN_SECONDS='nan')  # Not "every turn".
+        self.assertEqual(self.sent(), [])
+        self.hook('claude', 'turn-start', start)
+        self.hook('claude', 'turn-end', start, AGENT_NOTIFY_MIN_SECONDS='0')  # Probe: a usable 0 notifies.
         self.assertEqual(len(self.sent()), 1)
 
     def test_long_turn_reports_duration_and_last_message(self):
@@ -347,6 +437,35 @@ class Notifier(Home):
     def grok(self, event, payload, **env):
         """Claude's hook command as Grok runs it: its runner sets GROK_HOOK_EVENT."""
         return self.hook('claude', event, payload, GROK_HOOK_EVENT='stop', **env)
+
+    def test_claude_session_start_or_resume_drops_a_parked_run(self):
+        """A new Claude process cannot finish the last one's background work (seen
+        live, 2.1.346): the first short turn after it is not that run's total."""
+        state = self.home / '.local/state/agent-notify'
+        def age(tool, session, seconds):
+            (state / f'{zlib.crc32(f"{tool}:{session}".encode()):08x}.start').write_text(str(time.time() - seconds))
+        def run(session, source, extra, env):
+            tool = 'grok' if env else 'claude'
+            start = {'session_id': session, 'cwd': f'/w/{session}'}
+            self.hook('claude', 'turn-start', start, **env)
+            age(tool, session, 20 * 3600)
+            self.hook('claude', 'turn-end', {**start, 'background_tasks': [{'id': 'b1', 'status': 'running'}]}, **env)
+            self.hook('claude', 'session-start', {**start, 'source': source, **extra}, **env)
+            self.hook('claude', 'turn-start', start, **env)
+            self.hook('claude', 'turn-end', start, **env)  # A short turn.
+            self.hook('claude', 'turn-start', start, **env)
+            age(tool, session, 40)
+            self.hook('claude', 'turn-end', start, **env)
+            return [self.option(a, '--content') for a in self.sent() if self.option(a, '--title').endswith(f' · {session}')]
+        parked = ['after 20h00m in total', 'after 40s']
+        for label, source, extra, env, expected in [
+                ('resume', 'resume', {}, {}, ['after 40s']),
+                ('startup', 'startup', {}, {}, ['after 40s']),
+                ('compact keeps the run', 'compact', {}, {}, parked),
+                ('subagent start', 'resume', {'agent_id': 'a1'}, {}, parked),
+                ('grok keeps its park', 'resume', {}, {'GROK_HOOK_EVENT': 'session_start'}, parked)]:
+            with self.subTest(label):
+                self.assertEqual(run(label.split()[0], source, extra, env), expected)
 
     def test_claude_hooks_run_by_grok_are_named_grok(self):
         payload = {'session_id': 'g1', 'cwd': '/p', 'hook_event_name': 'Stop', 'reason': 'end_turn',
@@ -588,6 +707,22 @@ class Notifier(Home):
                                'last-assistant-message': review})
             self.assertEqual(len(self.sent()), expected, f'turn of {age}s')
         self.assertEqual(list((self.home / '.local/state/agent-notify').iterdir()), [], 'markers left behind')
+
+    def test_failed_review_delivery_leaves_the_report_to_the_notify(self):
+        """A review-shaped Codex Stop that cannot deliver must not silence the notify
+        that follows; one that delivers still keeps it quiet."""
+        self.stub('termux-notification', "import os, sys\nif os.environ.get('NOTIFY_FAIL'):\n    sys.exit(1)\n" + RECORDER)
+        review = review_json()
+        for label, fail, by_stop, by_notify in (('delivery failed', '1', 0, 1), ('delivered', '', 1, 0)):
+            with self.subTest(label):
+                self.log.unlink(missing_ok=True)
+                turn = {'session_id': 's', 'turn_id': f't-{len(label)}', 'cwd': '/p'}
+                self.hook('codex', 'turn-start', turn)
+                self.age_marker(120)
+                self.hook('codex', 'turn-end', {**turn, 'last_assistant_message': review}, NOTIFY_FAIL=fail)
+                self.assertEqual(len(self.sent()), by_stop)
+                self.codex_notify({'thread-id': 's', 'turn-id': turn['turn_id'], 'cwd': '/p', 'last-assistant-message': review})
+                self.assertEqual(len(self.sent()), by_stop + by_notify)
 
     def test_only_codex_leaves_a_stop_record(self):
         """The Stop record exists for Codex's notify; another harness has nothing to consume it."""
@@ -928,7 +1063,10 @@ class Installer(Home):
     def test_fresh_install_wires_every_harness(self):
         self.assertEqual(self.install().returncode, 0)
         claude = json.loads(self.claude.read_text())
-        self.assertEqual(sorted(claude['hooks']), ['Notification', 'PreToolUse', 'Stop', 'StopFailure', 'UserPromptSubmit'])
+        self.assertEqual(sorted(claude['hooks']), ['Notification', 'PreToolUse', 'SessionStart', 'Stop', 'StopFailure',
+                                                   'UserPromptSubmit'])
+        self.assertEqual(claude['hooks']['SessionStart'][0]['matcher'], 'startup|resume')
+        self.assertTrue(self.commands(claude, 'SessionStart')[0].endswith(' claude session-start'))
         self.assertTrue(self.commands(claude, 'StopFailure')[0].endswith(' claude turn-end'))
         self.assertEqual(claude['hooks']['Notification'][0]['matcher'], 'permission_prompt|elicitation_dialog')
         codex = json.loads(self.codex.read_text())
@@ -954,7 +1092,7 @@ class Installer(Home):
                 self.assertEqual(self.install().returncode, 0)
                 text = self.claude.read_text(encoding='utf-8')
                 self.assertIn('\n    "greeting": ' + written + ',\n', text)
-                self.assertIn('\n    "hooks": {\n        "UserPromptSubmit": [\n', text)
+                self.assertIn('\n    "hooks": {\n        "SessionStart": [\n', text)
                 self.assertEqual(json.loads(text)['greeting'], value)
 
     def test_standalone_grok_install_without_claude(self):
@@ -1079,16 +1217,20 @@ class Installer(Home):
 
     def test_foreign_hooks_and_settings_survive_install_and_remove(self):
         foreign = {'matcher': '', 'hooks': [{'type': 'command', 'command': 'say-done'}]}
-        self.claude.write_text(json.dumps({'model': 'opus', 'hooks': {'Stop': [foreign]}}))
+        setup = {'matcher': 'startup', 'hooks': [{'type': 'command', 'command': 'load-context'}]}
+        self.claude.write_text(json.dumps({'model': 'opus', 'hooks': {'Stop': [foreign], 'SessionStart': [setup]}}))
         self.antigravity.write_text(json.dumps({'mine': {'Stop': [{'command': 'x'}]}}))
         self.install()
         claude = json.loads(self.claude.read_text())
         self.assertEqual(claude['model'], 'opus')
         self.assertEqual(claude['hooks']['Stop'][0], foreign)
         self.assertEqual(len(claude['hooks']['Stop']), 2)
+        self.assertEqual(claude['hooks']['SessionStart'][0], setup)
+        self.assertEqual(len(claude['hooks']['SessionStart']), 2)
         self.assertTrue(self.backed_up('notify-claude-*'), 'a changed file is backed up')
         self.assertEqual(self.install('--remove').returncode, 0)
-        self.assertEqual(json.loads(self.claude.read_text()), {'model': 'opus', 'hooks': {'Stop': [foreign]}})
+        self.assertEqual(json.loads(self.claude.read_text()),
+                         {'model': 'opus', 'hooks': {'Stop': [foreign], 'SessionStart': [setup]}})
         self.assertEqual(json.loads(self.antigravity.read_text()), {'mine': {'Stop': [{'command': 'x'}]}})
         self.assertEqual(json.loads(self.codex.read_text()), {})
 

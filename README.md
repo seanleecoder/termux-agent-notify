@@ -66,7 +66,7 @@ The installer edits only user-level files, and only its own entries:
 
 | | File | Needs you | Finished |
 |---|---|---|---|
-| Claude Code | `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`) | permission prompt, `AskUserQuestion`, MCP input | `Stop`; `StopFailure` errors too |
+| Claude Code | `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`) | permission prompt, `AskUserQuestion`, MCP input | `Stop`; `StopFailure` errors too; `SessionStart` (startup, resume) drops a stale run's start |
 | Codex | `~/.codex/hooks.json`, `config.toml` (or `$CODEX_HOME`) | `PermissionRequest`, `request_user_input` | `Stop`; `/review` via `notify` in `config.toml` |
 | Antigravity | `~/.gemini/config/hooks.json` | `ask_question` only: its hooks have no permission event | `Stop`; errors too, cancels never |
 | Grok Build | runs the Claude file's hooks | permission prompt, `ask_user_question` | `Stop`; `StopFailure` errors too, cancels never |
@@ -108,17 +108,26 @@ The installer edits only user-level files, and only its own entries:
 - A turn that ends with background work in flight (Claude's background tasks,
   Grok's background tasks or one-shot scheduled wake) stays quiet. The turn
   that ends with nothing left reports the whole run ("after 2h00m in total"),
-  even if you submitted another prompt while the work was running.
+  even if you submitted another prompt while the work was running. When Claude
+  starts or resumes a session, a run its previous process left unfinished is
+  dropped, so the next turn reports its own duration. Rerun the installer once
+  after upgrading to wire that `SessionStart` hook. A Grok run left unfinished
+  that way still reports its old start once, and is pruned after 2 days.
 - A **permission** wait from Claude or Codex is held for 20 seconds while
   automatic approval runs. The alert is dropped if the turn ends or the
   transcript confirms the waiting call finished. When the hook has no call
   ID, all calls open at the start of the wait must finish. Incomplete
-  transcripts can mean an extra alert. Grok's waits are sent at once.
+  transcripts can mean an extra alert. Claude raises a background subagent's
+  prompt without naming the subagent, so an ID-less Claude wait is also sent
+  while a subagent active in the last 10 minutes has a call open. Codex sends
+  no call ID, so its wait follows the call whose arguments hold the waiting
+  command; without one clear match, any later Codex call keeps the wait open
+  until it finishes. Grok's waits are sent at once.
   See [docs/harnesses.md](docs/harnesses.md).
 - Each session has one notification: "finished" replaces that session's
   "needs you".
-- Tapping a notification opens Termux. Termux cannot be told which session to
-  show, so run the agent inside tmux to land on it: the tap switches tmux to the
+- Tapping a notification opens Termux, in the Android user or work profile
+  the agent runs in. Termux cannot be told which session to show, so run the agent inside tmux to land on it: the tap switches tmux to the
   agent's pane first.
 - A hook never fails the agent's turn: every error exits 0, and Antigravity
   always gets a JSON reply. If Antigravity sends a question without a
@@ -135,6 +144,8 @@ All are environment variables of the agent's process:
 | `AGENT_NOTIFY` | `1` | `0` silences every notification |
 | `AGENT_NOTIFY_MIN_SECONDS` | `30` | how long a turn must run before its end notifies |
 | `AGENT_NOTIFY_SETTLE_SECONDS` | `20` | how long a permission wait is held |
+
+A duration that is negative, infinite or not a number counts as its default.
 | `AGENT_NOTIFY_REDACT` | unset | `1` sends what happened without its text (see Privacy) |
 | `AGENT_NOTIFY_ID_PREFIX` | `agent-notify-` | prefix of the notification tags |
 

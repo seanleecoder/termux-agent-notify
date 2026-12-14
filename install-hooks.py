@@ -43,7 +43,7 @@ SCRIPT = HERE / 'agent-notify.py'
 SCRIPT_NAME = 'agent-notify.py'
 # agent-notify.py's NAMES and EVENTS; a test keeps them equal.
 TOOLS = ('claude', 'codex', 'antigravity', 'grok')
-EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice')
+EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice', 'session-start')
 ANTIGRAVITY_NAME = 'agent-notify'
 CODEX_NOTIFY = ['python3', '-I', str(SCRIPT), 'codex', 'turn-complete']
 
@@ -84,8 +84,11 @@ def group(tool, event, matcher=None):
 # fires a minute after every finished turn, which "finished" already covered.
 # agent-notify.py's settles() tells permission_prompt from the rest by payload.
 # StopFailure runs instead of Stop when an API error ends the turn, in Claude
-# (hooks reference) and in Grok alike.
-CLAUDE = {'UserPromptSubmit': ('turn-start', None),
+# (hooks reference) and in Grok alike. SessionStart drops a run's parked start
+# when Claude starts or resumes a session; Grok's own start sources (new, load)
+# never match Claude's names (Grok hooks guide), so Grok never runs it.
+CLAUDE = {'SessionStart': ('session-start', 'startup|resume'),
+          'UserPromptSubmit': ('turn-start', None),
           'Stop': ('turn-end', None),
           'StopFailure': ('turn-end', None),
           'Notification': ('notice', 'permission_prompt|elicitation_dialog'),

@@ -27,4 +27,17 @@ First public release.
 - The installer keeps a JSON file's indentation and writes its text without
   `\u` escapes when it rewrites it, and says `NOT removed from` when
   `--remove` refuses a file.
+- An ID-less Claude permission wait stays held while a recently active
+  subagent has a call open, since Claude raises a background subagent's prompt
+  without `agent_id` (seen live, 2.1.346).
+- Claude's `SessionStart` (startup, resume) drops a run's parked start, so the
+  first turn after a restart reports its own duration. Rerun the installer to
+  wire it.
+- A Codex permission wait follows the call whose arguments hold the waiting
+  command; without one clear match, a later Codex call keeps the wait open.
+- A review-shaped Codex `Stop` whose delivery fails leaves the report to the
+  `notify` that follows.
+- Durations that are negative, infinite or not a number fall back to their
+  defaults.
+- A tap opens Termux in the Android user the hook runs in, not always user 0.
 - `lib/procgroup.py` is agent-check's, copied unchanged at v0.1.0-2-g8f019f9.
