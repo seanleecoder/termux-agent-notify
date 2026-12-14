@@ -21,9 +21,13 @@ results, delayed writes and incomplete transcripts.
 
 Once the calls open at the offset have finished, later work in the window is
 no sign of a wait, except a Claude `tool_use` that carries the `message.id` of
-one of those calls: a sibling written late, which must finish too. Codex
-rollout items carry no message grouping, so there a late sibling written after
-the other calls' outputs would go unseen; that ordering has not been observed.
+one of those calls. Several such siblings can overlap. Each needs a matching
+result before the hook drops the alert. If an unknown call makes tracking
+uncertain while a sibling is pending, later siblings cannot clear the wait
+on their own.
+
+Codex rollout items carry no message grouping. A late sibling written after
+the other calls' outputs would go unseen. That ordering has not been observed.
 Codex `web_search_call` and `image_generation_call` items without a `call_id`
 are run by the API, never approved, and are skipped.
 
@@ -49,6 +53,9 @@ background subagents surface their prompts in the main session).
   (2.1.346 does).
 - A `Stop` with `background_tasks` in flight is a pause, not an end (payload
   verified live, 2.1.302). `/simplify`'s reviewers are such tasks.
+  The hook saves the earliest start separately across pauses and new prompts.
+  The first normal `Stop` with no work left reports the total duration once.
+  A `StopFailure` alerts immediately and leaves the saved start for a later wake.
 - A `permission_prompt` can arrive while auto mode is deciding. In isolated
   manual permission trials with Claude Code 2.1.346, the notification had no
   call ID. The transcript already showed one open `tool_use` in the serial

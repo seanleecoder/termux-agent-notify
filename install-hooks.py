@@ -256,7 +256,7 @@ def main(argv):
             continue
         try:
             old = config_edit.read(path)
-            new, note = edit(old, remove)
+            new, note = edit(old or '', remove)
             changed = config_edit.write(path, old, new, backups(), f'notify-{name}')
         except (OSError, ValueError) as error:
             failure = 'NOT removed from' if remove else 'NOT wired into'

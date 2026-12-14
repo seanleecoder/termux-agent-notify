@@ -206,8 +206,14 @@ class Notifier(Home):
             return {'type': 'assistant', 'message': {'id': message, 'content': [{'type': 'tool_use', 'id': key}]}}
         def done(key):
             return {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': key}]}}
+        siblings = [done('A'), use('B', 'm1'), use('C', 'm1')]
         cases = [('late sibling', [use('A', 'm1')], [done('A'), use('B', 'm1')], 1),
                  ('next message', [use('A', 'm1')], [done('A'), use('B', 'm2')], 0),
+                 ('both siblings resolved', [use('A', 'm1')], siblings + [done('C'), done('B')], 0),
+                 ('one sibling still waiting', [use('A', 'm1')], siblings + [done('C')], 1),
+                 ('unknown opener invalidates tracking', [use('A', 'm1')],
+                  [done('A'), use('B', 'm1'), use('X', 'm2'), use('C', 'm1'), done('C'), done('B')], 1),
+                 ('before initial settlement', [use('A', 'm1')], [use('B', 'm1'), done('A'), done('B')], 1),
                  ('late sibling resolved', [use('A', 'm1')], [done('A'), use('B', 'm1'), done('B')], 0)]
         sent = self.settle([('claude', 'notice', payload, before, after) for _, before, after, _ in cases])
         for (label, _, _, count), argvs in zip(cases, sent, strict=True):
@@ -323,7 +329,20 @@ class Notifier(Home):
         self.assertEqual(self.sent(), [])
         self.hook('claude', 'turn-end', {**start, 'background_tasks': [], 'last_assistant_message': 'Applied.'})
         [argv] = self.sent()
-        self.assertEqual(self.option(argv, '--content'), 'after 40s: Applied.')
+        self.assertEqual(self.option(argv, '--content'), 'after 40s in total: Applied.')
+
+    def test_claude_prompt_during_background_work_keeps_original_start(self):
+        start = {'session_id': 'c1'}
+        waiting = {**start, 'background_tasks': [{'id': 'a1'}]}
+        self.hook('claude', 'turn-start', start)
+        self.age_marker(90)
+        self.hook('claude', 'turn-end', waiting)
+        self.hook('claude', 'turn-start', start)
+        self.hook('claude', 'turn-end', waiting)
+        self.assertEqual(self.sent(), [])
+        self.hook('claude', 'turn-end', {**start, 'background_tasks': []})
+        self.assertEqual([self.option(n, '--content') for n in self.sent()], ['after 1m in total'])
+        self.assertEqual(list((self.home / '.local/state/agent-notify').glob('*.start')), [])
 
     def grok(self, event, payload, **env):
         """Claude's hook command as Grok runs it: its runner sets GROK_HOOK_EVENT."""
@@ -1134,6 +1153,31 @@ class Installer(Home):
                     self.assertEqual(self.claude.read_text(), original)
                     self.assertFalse(self.backed_up('notify-claude-*'))
                     self.assertEqual('agent-notify' in json.loads(self.antigravity.read_text()), not args)
+
+    def test_duplicate_json_keys_are_refused_and_untouched(self):
+        first = '"Stop":[{"hooks":[{"type":"command","command":"first"}]}]'
+        second = '"Stop":[{"hooks":[{"type":"command","command":"second"}]}]'
+        owned = '"PostToolUse":[{"hooks":[{"type":"command","command":"python3 /old/agent-notify.py claude notice"}]}]'
+        nested = '{"hooks":{' + first + ',' + second + ',' + owned + '}}'
+        top = '{"hooks":{' + first + '},"hooks":{' + second + ',' + owned + '}}'
+        for key, original in [('Stop', nested), ('hooks', top)]:
+            for args in ([], ['--remove']):
+                with self.subTest(key=key, args=args):
+                    self.claude.write_bytes(original.encode())
+                    result = self.install(*args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('duplicate JSON key', result.stderr)
+                    self.assertIn(key, result.stderr)
+                    self.assertEqual(self.claude.read_bytes(), original.encode())
+                    self.assertFalse(self.backed_up('notify-claude-*'))
+                    self.assertEqual('agent-notify' in json.loads(self.antigravity.read_text()), not args)
+
+        self.claude.write_text(nested.replace('"Stop"', '"PreToolUse"', 1))
+        for args in ([], ['--remove']):
+            self.install(*args).check_returncode()
+            config = json.loads(self.claude.read_text())
+            self.assertIn('first', self.commands(config, 'PreToolUse'))
+            self.assertIn('second', self.commands(config, 'Stop'))
 
     def test_codex_notify_goes_above_the_first_table_and_comments_survive(self):
         original = '# my settings\nmodel = "gpt"\n\n[tui]  # the TUI\nscreen = true\n'

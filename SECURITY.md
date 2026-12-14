@@ -18,8 +18,10 @@ process running as the same user.
   sessions; see "Privacy and the lock screen" in the [README](README.md).
 - Its state directory (`$XDG_STATE_HOME/agent-notify`, by default
   `~/.local/state/agent-notify`) holds one start time per running turn, and in
-  `backups/` (mode 0700) copies of the harness settings files the installer
-  changed.
+  `backups/` private copies (mode 0600) of settings files. The installer
+  checks that the backup directory belongs to you and has mode 0700 before
+  creating a copy. A backup can remain if the installer detects a concurrent
+  change and cancels the edit.
 - The installer edits only the user-level hook files listed in the README, and
   only entries whose command runs `agent-notify.py`. It never writes Grok's own
   hook files.

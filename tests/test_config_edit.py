@@ -55,13 +55,13 @@ class ConfigEdit(unittest.TestCase):
 
     def test_unchanged_text_writes_nothing(self):
         path = self.root / 'config.json'
-        self.assertFalse(config_edit.write(path, '', '', self.backups, 'label'))
+        self.assertFalse(config_edit.write(path, None, '', self.backups, 'label'))
         self.assertFalse(path.exists())
         self.assertFalse(self.backups.exists())
 
     def test_a_new_file_is_private_and_needs_no_backup(self):
         path = self.root / 'nested/config.json'
-        self.assertTrue(config_edit.write(path, '', '{}\n', self.backups, 'label'))
+        self.assertTrue(config_edit.write(path, None, '{}\n', self.backups, 'label'))
         self.assertEqual(path.read_text(), '{}\n')
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertFalse(self.backups.exists())
@@ -85,6 +85,60 @@ class ConfigEdit(unittest.TestCase):
         self.assertTrue(config_edit.write(path, '{}', '{"a": 1}', backups, 'label'))
         self.assertEqual(len(list(backups.iterdir())), 1)
         self.assertEqual(stat.S_IMODE(backups.stat().st_mode), 0o700)
+
+    def test_backup_requires_private_directory_and_keeps_private_copy(self):
+        path = self.root / 'config.json'
+        original = b'{\r\n  "name": "old"\r\n}\r\n'
+        path.write_bytes(original)
+        path.chmod(0o644)
+        self.backups.mkdir()
+        self.backups.chmod(0o755)
+        old = config_edit.read(path)
+        with self.assertRaisesRegex(ValueError, '0700'):
+            config_edit.write(path, old, '{}', self.backups, 'label')
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(self.backups.stat().st_mode), 0o755)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.backups.chmod(0o700)
+        self.assertTrue(config_edit.write(path, old, '{}', self.backups, 'label'))
+        [backup] = self.backups.iterdir()
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    def test_intervening_changes_are_preserved(self):
+        cases = [('changed', b'{}', b'{"a":2}'), ('created', None, b''),
+                 ('deleted', b'', None), ('newlines', b'{}\r\n', b'{}\n')]
+        for label, before, after in cases:
+            with self.subTest(label):
+                path = self.root / f'{label}.json'
+                if before is not None:
+                    path.write_bytes(before)
+                old = config_edit.read(path)
+                if after is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(after)
+                with self.assertRaisesRegex(ValueError, 'rerun'):
+                    config_edit.write(path, old, '{"b":1}', self.backups, label)
+                self.assertEqual(path.read_bytes() if path.exists() else None, after)
+                self.assertFalse(self.backups.exists())
+
+        # A save after the backup, while the replacement file is being prepared.
+        path = self.root / 'late.json'
+        path.write_text('{}')
+        chmod = config_edit.os.chmod
+
+        def save_during_chmod(tmp, mode, **kwargs):
+            chmod(tmp, mode, **kwargs)
+            if Path(tmp).parent == path.parent:
+                path.write_text('{"saved":true}')
+
+        with mock.patch.object(config_edit.os, 'chmod', side_effect=save_during_chmod):
+            with self.assertRaisesRegex(ValueError, 'rerun'):
+                config_edit.write(path, '{}', '{"b":1}', self.backups, 'late')
+        self.assertEqual(path.read_text(), '{"saved":true}')
+        self.assertEqual(list(self.root.glob('late.json.*')), [])
 
     def test_a_symlinked_config_is_written_where_it_points(self):
         target = self.root / 'dotfiles/config.json'

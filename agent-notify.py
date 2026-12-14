@@ -34,8 +34,8 @@ delivery needs is imported there.
 
 A turn that ends with background work in flight stays quiet, and the turn that
 ends with nothing left reports the whole run. Grok also waits for a one-shot
-schedule. Grok's wakes may run UserPromptSubmit, so its start is parked apart
-from the prompt's timer, and the Stop that ends the run reports it "in total".
+schedule. Claude and Grok park the run's start separately so another prompt
+cannot reset it. The Stop that ends the run reports it "in total".
 
 A permission wait is held for AGENT_NOTIFY_SETTLE_SECONDS (default 20) first:
 both harnesses fire it before their own approver (Claude's auto-mode classifier,
@@ -138,6 +138,8 @@ def take(path):
 
 def start_markers(tool, key, data):
     """Active turn and optional paused session, both pruned as .start files."""
+    if tool == 'claude' and key:
+        return marker(tool, key), marker(tool, key, 'paused.start')
     if tool != 'grok' or not key:
         return marker(tool, key), None
     # A StopFailure may arrive after another submit. Grok's promptId is
@@ -278,6 +280,7 @@ def resolved(tool, path, offset, data):
     pending = pending_calls(tool, before, turn, start == 0)
     batch = {message for message in pending.values() if message}
     settled = False
+    tracking_siblings = False
     for kind, key, message in transcript_events(tool, after, turn):
         if kind == 'end':
             return True
@@ -285,7 +288,11 @@ def resolved(tool, path, offset, data):
             # Later work is no sign of a wait, except an opener of the waiting calls'
             # own message written late: then it must finish too.
             if kind == 'open' and message in batch:
+                tracking_siblings = True
                 settled, pending = False, {key: message} if key else {}
+        elif tracking_siblings and pending and kind == 'open' and key and message in batch:
+            # Siblings can overlap. Never restart tracking once evidence was lost.
+            pending[key] = message
         elif kind in ('open', 'unknown', 'start'):
             # An opener may have been flushed late. We cannot identify the wait.
             pending.clear()
@@ -522,8 +529,7 @@ def main(argv, data):
         # say it recurs counts as one-shot.
         if (data.get('background_tasks') or data.get('backgroundTasks')
                 or any(not (isinstance(cron, dict) and cron.get('recurring') is True) for cron in crons)):
-            # Claude reuses the start. Grok can wake under another promptId, with or
-            # without a submit, so its start is parked; the run's earliest start stays.
+            # Keep the first start across later prompts and wakes without a submit.
             if paused:
                 try:
                     if paused.exists():

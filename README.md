@@ -75,9 +75,17 @@ The installer edits only user-level files, and only its own entries:
   <tool> <event>`), wherever the script lives. Re-running it after you move
   the checkout replaces the old entries in the same write that adds the new
   ones. Every other hook is left alone.
-- A file that is not valid JSON or TOML is refused, never overwritten. A file
-  it changes is backed up first to `$XDG_STATE_HOME/agent-notify/backups/`
-  (default `~/.local/state/agent-notify/backups/`, mode 0700).
+- The installer refuses invalid JSON or TOML and repeated JSON keys at any
+  depth. If you pasted two lists under the same event, combine them first.
+- Before changing an existing file it saves a private copy (mode 0600) in
+  `$XDG_STATE_HOME/agent-notify/backups/` (default
+  `~/.local/state/agent-notify/backups/`). That directory must belong to you
+  and have mode 0700. If it doesn't, the installer refuses the edit and
+  leaves the directory permissions alone.
+- The installer checks for changes before backup and again just before
+  replacing the file. If it detects another save, rerun setup or removal
+  after the other writer finishes. Avoid simultaneous edits because a save
+  between the last check and replacement can still be lost.
 - `install-hooks.py --remove` takes the hooks out again. It checks both the
   configured and default Claude settings files even after Grok is uninstalled.
 - Codex: the installer sets the top-level `notify` in `config.toml` only where
@@ -99,7 +107,8 @@ The installer edits only user-level files, and only its own entries:
   same 30 seconds. A turn you cancelled in Antigravity stays quiet.
 - A turn that ends with background work in flight (Claude's background tasks,
   Grok's background tasks or one-shot scheduled wake) stays quiet. The turn
-  that ends with nothing left reports the whole run ("after 2h00m in total").
+  that ends with nothing left reports the whole run ("after 2h00m in total"),
+  even if you submitted another prompt while the work was running.
 - A **permission** wait from Claude or Codex is held for 20 seconds while
   automatic approval runs. The alert is dropped if the turn ends or the
   transcript confirms the waiting call finished. When the hook has no call
