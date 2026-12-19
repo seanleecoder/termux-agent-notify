@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- macOS hooks use the built-in `osascript` for Notification Center alerts.
+  Set `AGENT_NOTIFY_BACKEND` to override automatic selection. Replacement
+  and tap actions remain Android-only.
+
 ## 0.1.0
 
 First public release.

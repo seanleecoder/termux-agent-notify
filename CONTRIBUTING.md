@@ -10,8 +10,11 @@ python3 -B -m unittest discover -s tests
 ```
 
 The suite needs only Python 3.11+ on Linux (including Termux) or macOS; it never
-reaches a real `termux-notification` or agent CLI. An empty collection is a
-failure, not a pass. Keep temporary fixtures in a short system `$TMPDIR`.
+reaches a real `termux-notification`, `osascript` or agent CLI. An empty
+collection is a failure, not a pass. Keep temporary fixtures in a short system `$TMPDIR`.
+
+Keep delivery tests on a stub-only PATH. Pin Android fixtures to
+`AGENT_NOTIFY_BACKEND=termux` even on macOS. Test real banners separately.
 
 Hook payloads change with the harnesses' releases. A report of drift is most
 useful with the tool's version and the payload as the hook received it (remove

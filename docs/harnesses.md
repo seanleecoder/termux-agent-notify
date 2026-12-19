@@ -210,6 +210,21 @@ The tests simulate both harnesses' task lists.
   but has no such switch for its own, so tools that run Grok headless can keep
   these hooks out of their turns only while they live in the Claude file.
 
+## macOS
+
+On macOS 27.2.1 with Python 3.15.3, the bounded runner submitted a synthetic
+AppleScript alert requesting Glass. In a temporary home, setup wired all
+four harnesses, a second install left the files unchanged, and the generated
+Claude Stop command submitted a synthetic completion. Removal cleared the
+entries. With a recording stub on PATH, synthetic Codex permission and
+review events both reached the notifier after detaching.
+
+These checks cover submission. Visible banners, sender identity, sound,
+Focus and denied permissions still need desktop verification. The automated
+tests use stub delivery and simulated events. Live agent prompts, completions,
+detached permission waits and Codex `/review` after hook approval remain
+unverified on macOS.
+
 ## Termux
 
 - `termux-notification --id` is the Android notification tag (Termux:API's

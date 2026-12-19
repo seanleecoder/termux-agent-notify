@@ -51,7 +51,8 @@ class Home(unittest.TestCase):
         self.bin.mkdir()
         self.log = self.home / 'notifications.jsonl'
         # Only the stub bin: a real termux-notification or claude must never be reached.
-        self.env = {'HOME': str(self.home), 'PATH': str(self.bin), 'NOTIFY_LOG': str(self.log)}
+        self.env = {'HOME': str(self.home), 'PATH': str(self.bin), 'NOTIFY_LOG': str(self.log),
+                    'AGENT_NOTIFY_BACKEND': 'termux'}
 
     def stub(self, name, code=RECORDER):
         path = self.bin / name
@@ -84,6 +85,56 @@ class Notifier(Home):
         markers = list((self.home / '.local/state/agent-notify').glob('*.start'))
         self.assertEqual(len(markers), 1)
         markers[0].write_text(str(time.time() - seconds))
+
+    def test_auto_backend_and_literal_arguments(self):
+        self.stub('osascript')
+        send = runpy.run_path(str(NOTIFY))['send']
+        title, body = '-e', '啟動 "\\$(id)"\nend run'
+        with mock.patch.dict(os.environ, {'PATH': str(self.bin)}, clear=True), \
+                mock.patch.dict(send.__globals__, bounded=mock.Mock(return_value=True)):
+            bounded = send.__globals__['bounded']
+            with mock.patch.object(sys, 'platform', 'darwin'):
+                self.assertTrue(send('claude', 's', title, body, True))
+                [command] = bounded.call_args.args
+                self.assertEqual(command[:2], [str(self.bin / 'osascript'), '-e'])
+                self.assertEqual(command[3:], ['--', title, body])
+                self.assertNotIn(body, command[2])
+                self.assertIn('display notification (item 2 of argv) with title (item 1 of argv)', command[2])
+            with mock.patch.object(sys, 'platform', 'linux'):
+                os.environ['AGENT_NOTIFY_BACKEND'] = 'auto'
+                self.assertTrue(send('claude', 's', title, body, False))
+                self.assertEqual(bounded.call_args.args[0][0], str(self.bin / 'termux-notification'))
+
+    def test_mac_alerts_redaction_and_quiet_turn(self):
+        self.env['AGENT_NOTIFY_BACKEND'] = 'osascript'
+        self.stub('osascript')
+        data = {'session_id': 's', 'cwd': '/p/private', 'message': '-e "世界"\n$(id)'}
+        self.hook('claude', 'notice', data, AGENT_NOTIFY='0')
+        self.hook('claude', 'turn-start', data)
+        self.hook('claude', 'turn-end', data)
+        self.assertEqual(self.sent(), [])
+        self.hook('claude', 'notice', data)
+        self.hook('claude', 'notice', data, GROK_HOOK_EVENT='notification', AGENT_NOTIFY_REDACT='1')
+        reply = self.hook('antigravity', 'question', {'conversationId': 'c', 'toolCall': {'name': 'ask_question'}})
+        self.assertEqual(json.loads(reply.stdout), {'decision': 'allow'})
+        self.hook('claude', 'turn-end', data)
+        claude, grok, agy, done = self.sent()
+        self.assertEqual(claude[-2:], ['Claude needs you · private', '-e "世界" $(id)'])
+        self.assertEqual(grok[-2:], ['Grok needs you', 'Waiting for you'])
+        self.assertEqual(agy[-2:], ['Antigravity needs you', 'Has a question'])
+        self.assertIn('sound name "Glass"', claude[1])
+        self.assertNotIn('sound name', done[1])
+        self.assertEqual(done[-2:], ['Claude finished · private', 'Turn finished'])
+
+    def test_mac_failures_are_private_and_never_fall_back(self):
+        for backend, message in [('osascript', 'missing'), ('', 'empty'), ('unknown', 'invalid'),
+                                 ('osascript', 'secret\x00text')]:
+            if message != 'missing':
+                self.stub('osascript')
+            result = self.hook('claude', 'notice', {'message': message}, AGENT_NOTIFY_BACKEND=backend)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr.strip(), 'agent-notify: no notification was delivered')
+        self.assertEqual(self.sent(), [])
 
     def test_permission_prompt_notifies_with_high_priority(self):
         result = self.hook('claude', 'notice', {'session_id': 's1', 'cwd': '/src/my-project',
@@ -361,7 +412,8 @@ class Notifier(Home):
         # As Termux:API runs a tap: dash -c, with none of the hook's PATH.
         shell = shutil.which('dash') or shutil.which('sh')
         for action in (plain, in_tmux):
-            subprocess.run([shell, '-c', action], env={'NOTIFY_LOG': str(self.log)}, check=True, timeout=20)
+            subprocess.run([shell, '-c', action], env={'NOTIFY_LOG': str(self.log),
+                    'AGENT_NOTIFY_BACKEND': 'termux'}, check=True, timeout=20)
         opened = ['start', '--user', str(os.getuid() // 100000), '-n', 'com.termux/com.termux.app.TermuxActivity']
         self.assertEqual(self.sent(), [opened, ['-S', '/run/tmux/default', 'switch-client', '-t', '%7'], opened])
 
@@ -781,9 +833,16 @@ class Notifier(Home):
         self.assertEqual(list((self.home / '.local/state/agent-notify').iterdir()), [], 'markers left behind')
 
     def test_failed_review_delivery_leaves_the_report_to_the_notify(self):
+        self.check_review_retry('termux-notification')
+
+    def test_mac_review_retry(self):
+        self.env['AGENT_NOTIFY_BACKEND'] = 'osascript'
+        self.check_review_retry('osascript')
+
+    def check_review_retry(self, executable):
         """A review-shaped Codex Stop that cannot deliver must not silence the notify
         that follows; one that delivers still keeps it quiet."""
-        self.stub('termux-notification', "import os, sys\nif os.environ.get('NOTIFY_FAIL'):\n    sys.exit(1)\n" + RECORDER)
+        self.stub(executable, "import os, sys\nif os.environ.get('NOTIFY_FAIL'):\n    sys.exit(1)\n" + RECORDER)
         review = review_json()
         for label, fail, enabled, by_stop, by_notify in (('delivery failed', '1', '1', 0, 1),
                                                          ('delivered', '', '1', 1, 0),
@@ -799,7 +858,9 @@ class Notifier(Home):
                 self.codex_notify({'thread-id': 's', 'turn-id': turn['turn_id'], 'cwd': '/p', 'last-assistant-message': review})
                 self.assertEqual(len(self.sent()), by_stop + by_notify)
                 if by_notify:
-                    self.assertEqual(self.option(self.sent()[0], '--content'), 'after 2m: No findings: patch is correct')
+                    argv = self.sent()[0]
+                    body = argv[-1] if executable == 'osascript' else self.option(argv, '--content')
+                    self.assertEqual(body, 'after 2m: No findings: patch is correct')
                 self.assertEqual(list((self.home / '.local/state/agent-notify').iterdir()), [])
 
     def test_only_codex_leaves_a_stop_record(self):
@@ -866,7 +927,8 @@ class Notifier(Home):
         Returns a function giving both pids once they exist. Survivors of a failing
         test are killed at cleanup."""
         pids = self.home / 'pids'
-        self.stub('termux-notification', 'import os, subprocess, sys, time\n'
+        executable = 'osascript' if self.env['AGENT_NOTIFY_BACKEND'] == 'osascript' else 'termux-notification'
+        self.stub(executable, 'import os, subprocess, sys, time\n'
                   'client = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
                   f'open({str(pids)!r}, "w").write(f"{{os.getpid()}} {{client.pid}}")\ntime.sleep(60)\n')
 
@@ -897,15 +959,29 @@ class Notifier(Home):
         sleeper.wait()
         self.assertFalse(alive(sleeper.pid))
 
+    def test_mac_timeout(self):
+        self.env['AGENT_NOTIFY_BACKEND'] = 'osascript'
+        self.check_timeout()
+
     def test_hung_notifier_leaves_no_process_behind(self):
+        self.check_timeout()
+
+    def check_timeout(self):
         pids = self.hang()
         started = time.monotonic()
         result = self.hook('claude', 'notice', {'session_id': 's'})
         self.assertLess(time.monotonic() - started, 15)
         self.assertIn('no notification was delivered', result.stderr)
-        self.assertEqual([pid for pid in pids() if alive(pid)], [], 'the termux-api client outlived the hook')
+        self.assertEqual([pid for pid in pids() if alive(pid)], [], 'the client outlived the hook')
+
+    def test_mac_cancellation(self):
+        self.env['AGENT_NOTIFY_BACKEND'] = 'osascript'
+        self.check_cancellation()
 
     def test_cancelled_hook_takes_its_clients_with_it(self):
+        self.check_cancellation()
+
+    def check_cancellation(self):
         """A harness cancels a hook by signalling the hook's group, which no longer
         includes the notifier's own group."""
         pids = self.hang()
@@ -1063,7 +1139,7 @@ class Notifier(Home):
 class Delivery(unittest.TestCase):
     """The delivery path loaded in-process: what runs only when something is sent."""
 
-    def run_hook(self, event, home, stdin='{"session_id": "s"}', path=NOTIFY, cwd=None):
+    def run_hook(self, event, home, stdin='{"session_id": "s"}', path=NOTIFY, cwd=None, backend='termux'):
         """Runs the hook as __main__ in a fresh interpreter; prints whether procgroup was loaded."""
         code = ('import io, runpy, sys\n'
                 'sys.argv = [sys.argv[1], "claude", sys.argv[2]]\n'
@@ -1073,19 +1149,21 @@ class Delivery(unittest.TestCase):
                 'print("procgroup" in sys.modules, file=sys.stderr)\n')
         bin_dir = Path(home) / 'bin'
         bin_dir.mkdir(exist_ok=True)
-        stub = bin_dir / 'termux-notification'
+        stub = bin_dir / ('osascript' if backend == 'osascript' else 'termux-notification')
         stub.write_text(f'#!{sys.executable}\n')
         stub.chmod(0o755)
         result = subprocess.run([sys.executable, '-B', '-I', '-c', code, str(path), event],
-                                env={'HOME': str(home), 'PATH': str(bin_dir)}, cwd=cwd,
+                                env={'HOME': str(home), 'PATH': str(bin_dir),
+                                     'AGENT_NOTIFY_BACKEND': backend}, cwd=cwd,
                                 capture_output=True, text=True, timeout=20)
         return result.stderr.strip().splitlines()[-1]
 
     def test_process_support_is_loaded_only_to_deliver(self):
         """turn-start runs on every Antigravity model call: it must stay cheap."""
         with tempfile.TemporaryDirectory() as home:
-            self.assertEqual(self.run_hook('turn-start', home), 'False')
-            self.assertEqual(self.run_hook('notice', home), 'True')  # Probe: a delivery loads it.
+            for backend in ('termux', 'osascript'):
+                self.assertEqual(self.run_hook('turn-start', home, backend=backend), 'False')
+                self.assertEqual(self.run_hook('notice', home, backend=backend), 'True')
 
     def test_isolated_startup_from_symlink_and_another_cwd(self):
         with tempfile.TemporaryDirectory() as directory:

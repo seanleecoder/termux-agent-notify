@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phone notification when an agent finishes a turn or needs you.
+"""Termux or macOS notification when an agent finishes a turn or needs you.
 
 Hook entry point for Claude Code, Codex, Antigravity and Grok Build:
 
@@ -29,9 +29,10 @@ requires a JSON object on stdout, always gets one. Set AGENT_NOTIFY=0 to silence
 it, AGENT_NOTIFY_MIN_SECONDS (default 30) to change how long a turn must run
 before its end is worth a notification, AGENT_NOTIFY_REDACT=1 to send what
 happened without its text (no message, question, command, error or project), and
-AGENT_NOTIFY_ID_PREFIX to change the prefix of the notification tags. Claude and Grok StopFailure alerts skip
-the duration check. Runs on every Antigravity model call, so anything only a
-delivery needs is imported there.
+AGENT_NOTIFY_ID_PREFIX to change the prefix of the Android notification tags.
+AGENT_NOTIFY_BACKEND defaults to auto (osascript on macOS, termux elsewhere).
+Claude and Grok StopFailure alerts skip the duration check. Runs on every
+Antigravity model call, so anything only a delivery needs is imported there.
 
 Claude and Grok park the first start while background work is in flight.
 Later long turns can still notify if only shells or monitors remain. Grok also
@@ -605,7 +606,7 @@ def tap_action(which):
     return ['--action', '{ ' + '; '.join(commands) + '; } >/dev/null 2>&1']
 
 
-def send(tool, session, title, content, urgent):
+def send_termux(tool, session, title, content, urgent):
     from shutil import which
     termux = which('termux-notification')
     if not termux:
@@ -613,6 +614,30 @@ def send(tool, session, title, content, urgent):
     return bounded([termux, '--id', str(notification_id(tool, session)), '--group', f'agent-{tool}',
                     '--title', title, '--content', content, '--priority', 'high' if urgent else 'default',
                     *tap_action(which)])
+
+
+def send_macos(title, content, urgent):
+    from shutil import which
+    osascript = which('osascript')
+    if not osascript or '\x00' in title or '\x00' in content:
+        return False
+    # Keep hook data out of AppleScript source, including text starting with -e.
+    sound = ' sound name "Glass"' if urgent else ''
+    script = ('on run argv\n'
+              f'display notification (item 2 of argv) with title (item 1 of argv){sound}\n'
+              'end run')
+    return bounded([osascript, '-e', script, '--', title, content])
+
+
+def send(tool, session, title, content, urgent):
+    backend = os.environ.get('AGENT_NOTIFY_BACKEND', 'auto')
+    if backend == 'auto':
+        backend = 'osascript' if sys.platform == 'darwin' else 'termux'
+    if backend == 'osascript':
+        return send_macos(title, content, urgent)
+    if backend == 'termux':
+        return send_termux(tool, session, title, content, urgent)
+    return False
 
 
 class Cancelled(Exception):
