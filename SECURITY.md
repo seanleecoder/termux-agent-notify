@@ -7,13 +7,17 @@ CHANGELOG.md, or the commit), what you ran and what happened.
 
 ## Trust model
 
-agent-notify runs as your Termux user, started by your coding agents' hooks,
+agent-notify runs as your local user, started by your coding agents' hooks,
 and trusts that user's files and PATH. It does not defend against another
 process running as the same user.
 
 - The hook reads the JSON payload its harness passes and, for a permission
-  wait, the session transcript the payload names. It runs
+  wait, the session transcript the payload names. On Android it runs
   `termux-notification`, and the tap action runs `am` and, inside tmux, `tmux`.
+- On macOS the hook passes the title and body as separate arguments to
+  `osascript` on PATH. The AppleScript source is fixed. Local process viewers
+  may expose those arguments and Notification Center may retain previews.
+  Set `AGENT_NOTIFY_REDACT=1` to omit session details from alerts.
 - Notification text can contain prompt, command and error text from your
   sessions; see "Privacy and the lock screen" in the [README](README.md).
 - Its state directory (`$XDG_STATE_HOME/agent-notify`, by default

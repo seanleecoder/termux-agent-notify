@@ -1,6 +1,6 @@
 # agent-notify
 
-Android notifications from Termux when Claude Code, Codex, Antigravity or Grok
+Notifications on macOS and Android (Termux) when Claude Code, Codex, Antigravity or Grok
 Build **needs you** or **finishes a turn** that ran 30 seconds or longer.
 One hook script, wired into each tool's user-level hooks. Python standard
 library only.
@@ -30,6 +30,9 @@ Text is clipped to 140 characters and otherwise sent as it is, not redacted.
 Android shows notifications on the lock screen unless you tell it not to, and
 may copy them to a paired watch or keep them in notification history.
 
+- On macOS, Notification Center can retain alerts. In System Settings →
+  Notifications, restrict previews and lock-screen visibility. Notification
+  text also travels in command arguments, which local process viewers may show.
 - To keep the text off the lock screen, turn on Android's **hide sensitive
   content** for lock-screen notifications (system-wide, or for Termux:API in its
   app notification settings).
@@ -40,19 +43,39 @@ may copy them to a paired watch or keep them in notification history.
 
 ## Requirements
 
+- Git and Python 3.11 or later. Check `python3 --version` on the PATH used by
+  your agents, especially when starting them from a GUI.
+- Any of `claude`, `codex`, `agy`, `grok`. Each is optional; a tool the
+  installer does not find is skipped. Setup detects `agy` on `PATH` even
+  before its first launch.
+
+### macOS
+
+Use a logged-in desktop session with the built-in `osascript` on PATH
+(normally in `/usr/bin`). No extra notification app is required. Try this
+from the checkout before installing hooks.
+
+```sh
+echo '{"message":"Test notification"}' | python3 -I agent-notify.py claude notice
+```
+
+If no banner appears, check the sender's notification permissions, alert
+style and sound in System Settings → Notifications, then check Focus.
+A successful submission can still be hidden. Headless and SSH sessions
+may have no access to the desktop.
+
+### Android
+
 - Android with [Termux](https://termux.dev) and the **Termux:API** app. Install
   both from the same source (for example both from F-Droid): apps from
   different sources are signed differently and cannot talk to each other.
   Allow notifications for Termux:API.
 - `pkg install python termux-api git`. Python 3.11 or later.
-- Any of `claude`, `codex`, `agy`, `grok`. Each is optional; a tool the
-  installer does not find is skipped. Setup detects `agy` on `PATH` even
-  before its first launch.
 - For a tap to open Termux: Android's **Display over other apps** permission
   for Termux (Settings → Apps → Termux). Without it the tap does nothing, and
   no error says so.
 
-## Setup
+## Setup on either platform
 
 ```sh
 git clone https://github.com/seanleecoder/termux-agent-notify ~/termux-agent-notify
@@ -128,16 +151,21 @@ The installer edits only user-level files, and only its own entries:
   hold the waiting command. Without one clear match, any later Codex call
   keeps the wait open until it finishes. Grok's waits are sent at once.
   See [docs/harnesses.md](docs/harnesses.md).
-- Each session has one notification: "finished" replaces that session's
-  "needs you".
-- Tapping a notification opens Termux, in the Android user or work profile
-  the agent runs in. Termux cannot be told which session to show, so run the agent inside tmux to land on it: the tap switches tmux to the
-  agent's pane first.
 - A hook never fails the agent's turn: every error exits 0, and Antigravity
   always gets a JSON reply. If Antigravity sends a question without a
   recognizable tool name, the hook cannot safely allow it and the question
-  may be denied. A stuck `termux-notification` is
-  killed after 5 seconds, with its process group.
+  may be denied. A stuck notifier is killed after 5 seconds with
+  its process group.
+
+| Feature | Android (Termux) | macOS |
+|---|---|---|
+| Delivery | Termux:API | Notification Center via AppleScript |
+| Follow-up alerts | One per session, grouped by agent | Alerts can stack. Check the session before acting on an old request. |
+| Questions, approval waits and errors | High priority | Requests the Glass sound. Normal completions request no sound. |
+| Tap | Opens Termux in the same Android profile and switches to the agent’s pane inside tmux | No terminal activation or pane switch |
+
+Termux cannot select a specific session on its own. Run the agent inside
+tmux to return to its pane.
 
 ## Configuration
 
@@ -146,10 +174,14 @@ All are environment variables of the agent's process:
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGENT_NOTIFY` | `1` | `0` silences every notification |
+| `AGENT_NOTIFY_BACKEND` | `auto` | `osascript` on macOS, `termux` elsewhere. Set either name explicitly to override. |
 | `AGENT_NOTIFY_MIN_SECONDS` | `30` | how long a turn must run before its end notifies |
 | `AGENT_NOTIFY_SETTLE_SECONDS` | `20` | how long a permission wait is held |
 | `AGENT_NOTIFY_REDACT` | unset | `1` sends what happened without its text (see Privacy) |
-| `AGENT_NOTIFY_ID_PREFIX` | `agent-notify-` | prefix of the notification tags |
+| `AGENT_NOTIFY_ID_PREFIX` | `agent-notify-` | Android notification tag prefix |
+
+An empty or unknown backend or a missing executable fails delivery without
+trying another backend. The hook still exits successfully.
 
 A duration that is negative, infinite or not a number counts as its default.
 
