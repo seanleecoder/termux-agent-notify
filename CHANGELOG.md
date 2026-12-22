@@ -5,6 +5,7 @@
 - macOS hooks use the built-in `osascript` for Notification Center alerts.
   Set `AGENT_NOTIFY_BACKEND` to override automatic selection. Replacement
   and tap actions remain Android-only.
+- CI runs the offline tests on Linux and macOS with Python 3.11 and 3.14.
 
 ## 0.1.0
 

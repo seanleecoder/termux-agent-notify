@@ -13,6 +13,11 @@ The suite needs only Python 3.11+ on Linux (including Termux) or macOS; it never
 reaches a real `termux-notification`, `osascript` or agent CLI. An empty
 collection is a failure, not a pass. Keep temporary fixtures in a short system `$TMPDIR`.
 
+CI runs the same tests on Linux and macOS through a pinned
+[agent-check](https://github.com/seanleecoder/agent-check) (`.github/workflows/tests.yml`).
+It covers the portable logic only: check Termux:API, real banners and the agent
+CLIs by hand.
+
 Keep delivery tests on a stub-only PATH. Pin Android fixtures to
 `AGENT_NOTIFY_BACKEND=termux` even on macOS. Test real banners separately.
 
