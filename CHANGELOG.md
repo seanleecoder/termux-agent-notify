@@ -1,20 +1,17 @@
 # Changelog
 
-## Unreleased
-
-- macOS hooks use the built-in `osascript` for Notification Center alerts.
-  Set `AGENT_NOTIFY_BACKEND` to override automatic selection. Replacement
-  and tap actions remain Android-only.
-- CI runs the offline tests on Linux and macOS with Python 3.11 and 3.14.
-
 ## 0.1.0
 
 First public release.
 
-- Termux notifications when Claude Code, Codex, Antigravity or Grok Build needs
-  you or finishes a turn of 30 seconds or more; Claude and Grok API errors at
-  once. One hook script, `agent-notify.py`, and an installer,
+- Notifications on Android (Termux) and macOS when Claude Code, Codex,
+  Antigravity or Grok Build needs you or finishes a turn of 30 seconds or more;
+  Claude and Grok API errors at once. One hook script, `agent-notify.py`, and an installer,
   `install-hooks.py`, for each tool's user-level hooks.
+- macOS hooks use the built-in `osascript` for Notification Center alerts.
+  Set `AGENT_NOTIFY_BACKEND` to override automatic selection. Replacement
+  and tap actions are Android-only.
+- CI runs the offline tests on Linux and macOS with Python 3.11 and 3.14.
 - The installer recognises its entries by their command, wherever the script
   lives, and replaces them in one write per file. It leaves a matching Codex
   `notify` in place, including comments and multiline formatting.
