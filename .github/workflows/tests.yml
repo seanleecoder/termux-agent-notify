@@ -1,0 +1,39 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    # Stub notifiers and synthetic payloads only: no Termux:API, agent CLI or secret.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: agent-notify
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: seanleecoder/agent-check
+          ref: 8f019f9899b66f61c3bb628bd7ebb70ca0c77e83  # v0.2.0
+          path: agent-check
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # check-unittest.py fails an empty collection; plain discovery on Python 3.11 passes it.
+      - name: Offline suite
+        working-directory: agent-notify
+        run: python3 -B ../agent-check/run-check.py --timeout 900 --blocked-exit 125 -- python3 -B ../agent-check/check-unittest.py tests --jobs 4
