@@ -5,35 +5,32 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
+# macos.yml calls this file, and github.workflow is then "macos": the two never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   offline:
     # Stub notifiers and synthetic payloads only: no Termux:API, agent CLI or secret.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.11']
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.os || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          path: agent-notify
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          repository: seanleecoder/agent-check
-          ref: 8f019f9899b66f61c3bb628bd7ebb70ca0c77e83  # v0.2.0
-          path: agent-check
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
-      # check-unittest.py fails an empty collection; plain discovery on Python 3.11 passes it.
-      - name: Offline suite
-        working-directory: agent-notify
-        run: python3 -B ../agent-check/run-check.py --timeout 900 --blocked-exit 125 -- python3 -B ../agent-check/check-unittest.py tests --jobs 4
+          python-version: '3.11'
+      # Before Python 3.12, unittest passes when it finds no tests.
+      - run: python3 -B -c 'import sys, unittest; sys.exit(not unittest.defaultTestLoader.discover("tests").countTestCases())'
+      - run: python3 -B -m unittest discover -s tests -v
