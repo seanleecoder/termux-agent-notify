@@ -2,7 +2,7 @@
 
 What agent-notify relies on in each tool, and what was seen live. The versions
 are the ones observed; later releases may differ. Reports of drift are welcome
-(see CONTRIBUTING.md).
+(see AGENTS.md).
 
 ## Permission waits in Claude Code and Codex
 

@@ -211,7 +211,7 @@ How each harness's hooks behave, and what was verified live, is in
 python3 -B -m unittest discover -s tests
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [AGENTS.md](AGENTS.md).
 
 ## See also
 
