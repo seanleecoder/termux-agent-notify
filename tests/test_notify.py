@@ -1140,13 +1140,13 @@ class Delivery(unittest.TestCase):
     """The delivery path loaded in-process: what runs only when something is sent."""
 
     def run_hook(self, event, home, stdin='{"session_id": "s"}', path=NOTIFY, cwd=None, backend='termux'):
-        """Runs the hook as __main__ in a fresh interpreter; prints whether procgroup was loaded."""
+        """Runs the hook as __main__ in a fresh interpreter; prints whether subprocess was loaded."""
         code = ('import io, runpy, sys\n'
                 'sys.argv = [sys.argv[1], "claude", sys.argv[2]]\n'
                 'sys.stdin = io.StringIO(' + repr(stdin) + ')\n'
                 'try:\n    runpy.run_path(sys.argv[0], run_name="__main__")\n'
                 'except SystemExit:\n    pass\n'
-                'print("procgroup" in sys.modules, file=sys.stderr)\n')
+                'print("subprocess" in sys.modules, file=sys.stderr)\n')
         bin_dir = Path(home) / 'bin'
         bin_dir.mkdir(exist_ok=True)
         stub = bin_dir / ('osascript' if backend == 'osascript' else 'termux-notification')
@@ -1176,15 +1176,32 @@ class Delivery(unittest.TestCase):
             subprocess.run([sys.executable, '-B', '-I', '-c', code, str(entry)], cwd=directory,
                            capture_output=True, text=True, timeout=20, check=True)
 
-    def test_cleanup_error_is_not_delivered(self):
-        module = runpy.run_path(str(NOTIFY), run_name='delivery_probe')
-        sys.path.insert(0, str(ROOT / 'lib'))
-        self.addCleanup(sys.path.remove, str(ROOT / 'lib'))
-        import procgroup
-        with mock.patch.object(procgroup, 'run', side_effect=procgroup.CleanupError()):
-            self.assertFalse(module['bounded'](['unused']))
-        with mock.patch.object(procgroup, 'run', return_value=subprocess.CompletedProcess([], 0)):
-            self.assertTrue(module['bounded'](['unused']))  # Probe: a clean run is delivered.
+    def test_ignored_hangup_stays_ignored_and_handlers_come_back(self):
+        bounded = runpy.run_path(str(NOTIFY), run_name='delivery_probe')['bounded']
+        hangup = [sys.executable, '-c', 'import os, signal; os.kill(os.getppid(), signal.SIGHUP)']
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        for handler in (signal.SIG_IGN, signal.SIG_DFL):
+            signal.signal(signal.SIGHUP, handler)
+            if handler == signal.SIG_IGN:
+                self.assertTrue(bounded(hangup))
+            else:  # Probe: the same signal cancels a hook that does not ignore it.
+                with self.assertRaisesRegex(Exception, 'SIGHUP'):
+                    bounded(hangup)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), handler)
+
+    def test_client_left_by_a_finished_notifier_is_killed(self):
+        bounded = runpy.run_path(str(NOTIFY), run_name='delivery_probe')['bounded']
+        with tempfile.TemporaryDirectory() as directory:
+            pid = Path(directory) / 'pid'
+            code = ('import subprocess, sys; from pathlib import Path; '
+                    'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+                    'Path(sys.argv[1]).write_text(str(p.pid))')
+            self.assertTrue(bounded([sys.executable, '-c', code, str(pid)]))
+            for _ in range(50):  # SIGKILL is not instant.
+                if not alive(int(pid.read_text())):
+                    break
+                time.sleep(0.02)
+            self.assertFalse(alive(int(pid.read_text())))
 
 
 class Installer(Home):

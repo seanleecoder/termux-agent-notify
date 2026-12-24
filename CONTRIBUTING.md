@@ -33,7 +33,5 @@ anything private from it first). Behaviour seen live is recorded in
   every Antigravity model call.
 - The installer changes only entries it recognises as its own, and refuses a
   file it cannot parse.
-- `lib/procgroup.py` is agent-check's, copied unchanged. Fix it there, then copy
-  it again and record the version in CHANGELOG.md.
 
 Contributions are accepted under the [MIT license](LICENSE).
