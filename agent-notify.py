@@ -650,16 +650,31 @@ def cancel(signum, frame):
 
 
 def bounded(command):
-    """Ordinary delivery failures are false; cancellation retains its hook policy."""
-    import signal
+    """True when command exits 0 in time. It runs in its own process group, which is
+    killed however this ends: a cancelled or timed-out hook leaves no client behind."""
     # Most hook events only inspect markers. Load process support on delivery.
-    lib = str(Path(__file__).resolve().parent / 'lib')
-    if lib not in sys.path:
-        sys.path.insert(0, lib)
-    import procgroup  # lib/procgroup.py, copied from agent-check
-    return procgroup.delivered(
-        command, timeout=NOTIFY_TIMEOUT, signals=(signal.SIGTERM, signal.SIGINT, signal.SIGHUP), interrupt=cancel,
-        on_cleanup_error=lambda error: print('agent-notify: process cleanup failed', file=sys.stderr))
+    import signal
+    import subprocess
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    process = None
+    try:
+        for signum, handler in previous.items():
+            if handler != signal.SIG_IGN:  # Under nohup, a hangup stays ignored.
+                signal.signal(signum, cancel)
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        return process.wait(timeout=NOTIFY_TIMEOUT) == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        if process:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass  # Nothing left; macOS refuses a group of zombies only.
+            process.wait()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def antigravity_reply(event, data):

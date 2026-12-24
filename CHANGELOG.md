@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The hook runs the notifier itself; `lib/procgroup.py`, the copy of
+  agent-check's process library, is gone. A stuck notifier is still killed with
+  its process group after 5 seconds or when the hook is cancelled.
+
 ## 0.1.0
 
 First public release.

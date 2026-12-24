@@ -201,8 +201,6 @@ or turn hooks off in the tool itself (Claude's `disableAllHooks`).
   older than two days are pruned.
 - `install-hooks.py`: the installer.
 - `lib/config_edit.py`: safe edits of the harnesses' JSON and TOML files.
-- `lib/procgroup.py`: bounded process-group runs, copied from
-  [agent-check](https://github.com/seanleecoder/agent-check).
 
 How each harness's hooks behave, and what was verified live, is in
 [docs/harnesses.md](docs/harnesses.md).
