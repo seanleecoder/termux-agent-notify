@@ -644,11 +644,6 @@ class Cancelled(Exception):
     pass
 
 
-def cancel(signum, frame):
-    import signal
-    raise Cancelled(signal.Signals(signum).name)
-
-
 def bounded(command):
     """True when command exits 0 in time. It runs in its own process group, which is
     killed however this ends: a cancelled or timed-out hook leaves no client behind."""
@@ -656,23 +651,39 @@ def bounded(command):
     import signal
     import subprocess
     previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
-    process = None
+    process, waiting, cancelled = None, False, None
+
+    def cancel(signum, frame):
+        """Raise only during the wait: earlier or later, that would skip the kill below."""
+        nonlocal waiting, cancelled
+        cancelled = cancelled or signal.Signals(signum).name
+        if waiting:
+            waiting = False
+            raise Cancelled(cancelled)
+
     try:
         for signum, handler in previous.items():
             if handler != signal.SIG_IGN:  # Under nohup, a hangup stays ignored.
                 signal.signal(signum, cancel)
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, start_new_session=True)
+        waiting = True
+        if cancelled:  # While the client started.
+            raise Cancelled(cancelled)
         return process.wait(timeout=NOTIFY_TIMEOUT) == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
     finally:
+        waiting = False
         if process:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass  # Nothing left; macOS refuses a group of zombies only.
-            process.wait()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass  # It cannot die right now. The agent must not wait for it.
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 

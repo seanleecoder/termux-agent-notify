@@ -1189,6 +1189,44 @@ class Delivery(unittest.TestCase):
                     bounded(hangup)
             self.assertEqual(signal.getsignal(signal.SIGHUP), handler)
 
+    def test_a_signal_outside_the_wait_leaves_no_client(self):
+        """Before Popen has returned, and again while the first signal is cleaned up."""
+        start, kill = subprocess.Popen, os.killpg
+        clients = []
+
+        def signalled_start(*args, **kwargs):
+            clients.append(start(*args, **kwargs))
+            os.kill(os.getpid(), signal.SIGTERM)
+            return clients[-1]
+
+        def signalled_kill(pgid, signum):
+            os.kill(os.getpid(), signal.SIGHUP)
+            kill(pgid, signum)
+
+        bounded = runpy.run_path(str(NOTIFY), run_name='delivery_probe')['bounded']
+        before = [signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)]
+        with mock.patch.object(subprocess, 'Popen', signalled_start), \
+                mock.patch.object(os, 'killpg', signalled_kill), self.assertRaisesRegex(Exception, 'SIGTERM'):
+            bounded([sys.executable, '-c', 'import time; time.sleep(30)'])
+        client, = clients
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        self.assertEqual(client.poll(), -signal.SIGKILL)
+        self.assertEqual([signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)], before)
+
+    def test_a_client_that_does_not_die_does_not_hold_the_hook(self):
+        bounded = runpy.run_path(str(NOTIFY), run_name='delivery_probe')['bounded']
+        start = subprocess.Popen
+        clients = []
+        with mock.patch.dict(bounded.__globals__, NOTIFY_TIMEOUT=0.1), \
+                mock.patch.object(subprocess, 'Popen', lambda *a, **k: clients.append(start(*a, **k)) or clients[-1]), \
+                mock.patch.object(os, 'killpg', side_effect=PermissionError):
+            self.assertFalse(bounded([sys.executable, '-c', 'import time; time.sleep(30)']))
+        client, = clients
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        self.assertIsNone(client.poll())  # Probe: it was still running when the hook gave up.
+
     def test_client_left_by_a_finished_notifier_is_killed(self):
         bounded = runpy.run_path(str(NOTIFY), run_name='delivery_probe')['bounded']
         with tempfile.TemporaryDirectory() as directory:
