@@ -4,7 +4,7 @@
     install-hooks.py [--remove]
 
 Claude Code: ~/.claude/settings.json   Codex: ~/.codex/hooks.json
-Antigravity: ~/.gemini/config/hooks.json
+Antigravity: ~/.gemini/config/hooks.json   Cursor: ~/.cursor/hooks.json
 Codex /review: top-level `notify` in ~/.codex/config.toml, since Codex runs no
 Stop hook for a review thread. Set only where there is none: edited as text so
 comments survive, and refused unless re-parsing shows exactly that change.
@@ -17,6 +17,12 @@ as `grok`. It matches ask_user_question there. Grok gets no hook file of its
 own: Grok has no switch that disables its own hook files per process, whereas
 it can turn the Claude file's hooks off (GROK_CLAUDE_HOOKS_ENABLED=false), so
 tools that run Grok headless can keep notifications out of their turns.
+
+Cursor runs the Claude file's hooks beside its own, but its terminal UI skips them
+at a turn's start and end unless ~/.cursor/hooks.json or the project's has hooks
+for those events too (2026.12.23). So it gets entries of its own, and
+agent-notify.py silences the Claude ones there. Anyone else's Claude hooks for
+those events start running in Cursor with them, so the installer names them.
 
 User-level on purpose: a notification is about you, not a project, and none of
 these files is in a repo. An entry is ours when its command runs a script named
@@ -42,9 +48,16 @@ import config_edit  # noqa: E402  (lib/, located through HERE above)
 SCRIPT = HERE / 'agent-notify.py'
 SCRIPT_NAME = 'agent-notify.py'
 # agent-notify.py's NAMES and EVENTS; a test keeps them equal.
-TOOLS = ('claude', 'codex', 'antigravity', 'grok')
+TOOLS = ('claude', 'codex', 'antigravity', 'grok', 'cursor')
 EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice', 'session-start')
 ANTIGRAVITY_NAME = 'agent-notify'
+# The events Cursor CLI 2026.12.23-045d656 accepts (its hook validator). One it does
+# not know makes it ignore the whole file.
+CURSOR_EVENTS = frozenset((
+    'beforeShellExecution', 'beforeMCPExecution', 'afterShellExecution', 'afterMCPExecution', 'beforeReadFile',
+    'afterFileEdit', 'beforeTabFileRead', 'afterTabFileEdit', 'stop', 'beforeSubmitPrompt', 'afterAgentResponse',
+    'afterAgentThought', 'sessionStart', 'sessionEnd', 'preCompact', 'subagentStart', 'subagentStop', 'preToolUse',
+    'postToolUse', 'postToolUseFailure', 'workspaceOpen'))
 CODEX_NOTIFY = ['python3', '-I', str(SCRIPT), 'codex', 'turn-complete']
 
 
@@ -164,16 +177,99 @@ def merge_antigravity(config, remove):
                         flat_events=('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'))
 
 
+def positive_integer(value):
+    """JavaScript's reading of a JSON number: 1.0 and 1e2 are integers, true is no
+    number, and what a double cannot hold is infinite."""
+    try:
+        return type(value) in (int, float) and value > 0 and float(value).is_integer()
+    except OverflowError:
+        return False
+
+
+def merge_cursor(config, remove):
+    """Cursor ignores the whole file unless "version" is a positive integer and
+    "hooks" an object, so both outlive our entries. Adding a version to a file that
+    has none would switch on hooks that never ran: refuse it instead.
+
+    Its entries are flat, on every event: other fields of an entry, "hooks" included,
+    mean nothing to Cursor and stay. So does a prompt hook with a leftover "command"."""
+    if not remove:
+        version = config.setdefault('version', 1) if not config else config.get('version')
+        if not positive_integer(version):
+            raise ValueError('"version" is not a positive integer, so Cursor ignores this file')
+    # Without "loop_limit": null Cursor skips a stop hook once other hooks have
+    # continued the turn five times, and a failure or cancel then would go unseen.
+    additions = {'beforeSubmitPrompt': handler('cursor', 'turn-start'),
+                 'stop': {**handler('cursor', 'turn-end'), 'loop_limit': None}}
+    hooks = config.get('hooks', {})
+    if not isinstance(hooks, dict):
+        raise ValueError('"hooks" is not an object')
+    for event, entries in list(hooks.items()):
+        if event in additions:
+            if not isinstance(entries, list):
+                raise ValueError(f'"hooks.{event}" is not a list')
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f'invalid handler in "hooks.{event}"')
+                if 'hooks' in entry and not {'command', 'prompt'} & entry.keys():
+                    raise ValueError(f'unexpected matcher group in "hooks.{event}"')
+        if isinstance(entries, list) and entries:
+            hooks[event] = [e for e in entries if not (ours(e) and e.get('type', 'command') == 'command')]
+            if not hooks[event]:
+                del hooks[event]
+    if not remove:
+        for event, entry in additions.items():
+            hooks.setdefault(event, []).append(entry)
+        config['hooks'] = hooks
+    return config
+
+
+def cursor_problems(hooks):
+    """What Cursor CLI 2026.12.23-045d656's validator rejects for certain, as "event[0].field".
+    One such value makes it ignore the whole file. Whether a matcher compiles is left
+    to Cursor: a JavaScript regular expression is not a Python one."""
+    def filled(value):
+        return isinstance(value, str) and bool(value.strip())
+    checks = {'timeout': lambda v: type(v) in (int, float) and v > 0,
+              'loop_limit': lambda v: v is None or positive_integer(v),
+              'failClosed': lambda v: isinstance(v, bool),
+              'matcher': lambda v: isinstance(v, str)}
+    for event, entries in hooks.items():
+        if event not in CURSOR_EVENTS:
+            continue  # Reported by its name.
+        if not isinstance(entries, list):
+            yield event
+            continue
+        for index, entry in enumerate(entries):
+            where = f'{event}[{index}]'
+            if not isinstance(entry, dict):
+                yield where
+                continue
+            kind = entry.get('type', 'command')
+            if kind == 'prompt':
+                if not filled(entry.get('prompt')):
+                    yield f'{where}.prompt'
+                if 'model' in entry and not filled(entry['model']):
+                    yield f'{where}.model'
+            elif kind != 'command':
+                yield f'{where}.type'
+            elif not isinstance(entry.get('command'), str):
+                yield f'{where}.command'
+            yield from (f'{where}.{field}' for field, valid in checks.items()
+                        if field in entry and not valid(entry[field]))
+
+
 def json_indent(text):
     """The file's own indentation, from its first indented member: a tab or spaces."""
     match = re.search(r'^(\t| +)(?=")', text, re.MULTILINE)
     return match.group(1) if match else 2
 
 
-def json_edit(merge):
+def json_edit(merge, encode=lambda new: new):
     """A text edit from a dict merge. No file and nothing to add stays no file. A
     rewrite keeps the file's indentation and writes its text as it is, not as
-    \\u escapes, except where it cannot be UTF-8 (an escaped lone surrogate)."""
+    \\u escapes, except where it cannot be UTF-8 (an escaped lone surrogate) or
+    where encode() escapes more."""
     def edit(text, remove):
         original = config_edit.json_object(text)
         config = merge(copy.deepcopy(original), remove)
@@ -185,10 +281,63 @@ def json_edit(merge):
             new.encode('utf-8')
         except UnicodeEncodeError:
             new = json.dumps(config, indent=indent, allow_nan=False)
+        new = encode(new)
         if config_edit.json_object(new) != config:
             raise ValueError('edit would change more than our hooks; edit it by hand')
         return new + '\n', None
     return edit
+
+
+def cursor_strip(text):
+    """The text as Cursor parses it: it cuts out comments first, also inside strings
+    (parseJSONC, 2026.12.23)."""
+    return re.sub(r'/\*.*?\*/', '', re.sub(r'//[^\n\r\u2028\u2029]*', '', text), flags=re.DOTALL)
+
+
+def cursor_escape(new):
+    """Hide what Cursor would take for a comment: "https:\\u002f/…" is the same JSON."""
+    return re.sub(r'/(?=[/*])', r'\\u002f', new)
+
+
+def claude_hooks_in_cursor(home):
+    """The events with someone else's hooks in the Claude file that Cursor runs only
+    beside an entry in its own file, which merge_cursor() adds. Cursor reads this
+    file whatever CLAUDE_CONFIG_DIR says."""
+    try:
+        config = config_edit.json_object(config_edit.read(home / '.claude/settings.json') or '')
+    except (OSError, ValueError):
+        return []  # No reason to leave Cursor unwired.
+    hooks = config.get('hooks')
+    found = []
+    for event in ('UserPromptSubmit', 'Stop'):
+        entries = hooks.get(event) if isinstance(hooks, dict) else None
+        if isinstance(entries, list) and any(isinstance(e, dict) and e.get('hooks') for e in without_ours(entries)):
+            found.append(event)
+    return found
+
+
+def cursor_edit(text, remove):
+    """(new text, note). A file that Cursor rejects or misreads because a string holds
+    // or /*…*/ is refused: escaping it would switch on hooks that never ran."""
+    new, _ = json_edit(merge_cursor, cursor_escape)(text, remove)
+    if new != text or not remove:  # A rewrite, or a claim that the file works.
+        try:
+            same = config_edit.json_object(cursor_strip(text)) == config_edit.json_object(text)
+        except ValueError:
+            same = False
+        if not same:
+            raise ValueError('Cursor takes a "//" or "/*…*/" in a string here for a comment; '
+                             'check that hook, then write its slashes as \\u002f')
+    if remove:
+        return new, None
+    hooks = config_edit.json_object(new)['hooks']
+    faults = [f'{verb} {", ".join(names)}' for verb, names in (
+        ('does not know', [repr(event) for event in hooks if event not in CURSOR_EVENTS]),
+        ('rejects', list(cursor_problems(hooks)))) if names]
+    if not faults:
+        return new, None
+    return new, ('has the notification hooks, but Cursor may ignore the whole file: Cursor 2026.12.23 '
+                 + ' and '.join(faults))
 
 
 def codex_notify(text, remove):
@@ -230,6 +379,7 @@ def targets(home, remove=False):
     claude = Path(os.environ.get('CLAUDE_CONFIG_DIR') or default)
     codex = Path(os.environ.get('CODEX_HOME') or home / '.codex')
     gemini = home / '.gemini/config'
+    cursor = home / '.cursor'
     has_claude = claude.is_dir() or shutil.which('claude')
     has_grok = (home / '.grok').is_dir() or shutil.which('grok')
     has_codex = codex.is_dir() or shutil.which('codex')
@@ -243,7 +393,9 @@ def targets(home, remove=False):
     return [('claude', settings, has_claude or visit_shared, edit), *grok,
             ('codex', codex / 'hooks.json', has_codex, json_edit(lambda c, r: merge_grouped(c, 'codex', CODEX, r))),
             ('codex-review', codex / 'config.toml', has_codex, codex_notify),
-            ('antigravity', gemini / 'hooks.json', gemini.is_dir() or shutil.which('agy'), json_edit(merge_antigravity))]
+            ('antigravity', gemini / 'hooks.json', gemini.is_dir() or shutil.which('agy'), json_edit(merge_antigravity)),
+            # Cursor finds this file by the home directory alone, whatever CURSOR_CONFIG_DIR says.
+            ('cursor', cursor / 'hooks.json', cursor.is_dir() or shutil.which('cursor-agent'), cursor_edit)]
 
 
 def main(argv):
@@ -270,9 +422,12 @@ def main(argv):
             continue
         if note:
             print(f'  notify: {name} {path} {note}')
-            continue
-        verb = 'removed from' if remove else 'wired into'
-        print(f'  notify: {name} {verb} {path}' + ('' if changed else ' (unchanged)'))
+        else:
+            verb = 'removed from' if remove else 'wired into'
+            print(f'  notify: {name} {verb} {path}' + ('' if changed else ' (unchanged)'))
+        if name == 'cursor' and not remove and (events := claude_hooks_in_cursor(Path.home())):
+            print(f'  notify: these entries make cursor run your other {" and ".join(events)} hooks in '
+                  '~/.claude/settings.json too')
         if name == 'codex' and changed and not remove:
             print('  notify: codex runs new hooks only after you approve them: open codex and accept the review')
     return 1 if failed else 0

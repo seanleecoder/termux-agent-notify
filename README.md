@@ -1,7 +1,8 @@
 # agent-notify
 
 Notifications on macOS and Android (Termux) when Claude Code, Codex, Antigravity or Grok
-Build **needs you** or **finishes a turn** that ran 30 seconds or longer.
+Build **needs you** or **finishes a turn** that ran 30 seconds or longer. The Cursor CLI
+notifies about finished turns only.
 One hook script, wired into each tool's user-level hooks. Python standard
 library only.
 
@@ -12,14 +13,14 @@ Grok stopped with an error · web     rate_limit: 529 overloaded
 ```
 
 This is an unofficial tool, not affiliated with or endorsed by Anthropic,
-OpenAI, Google or xAI. Claude Code, Codex, Antigravity, Gemini and Grok are
-trademarks of their owners.
+OpenAI, Google, xAI or Anysphere. Claude Code, Codex, Antigravity, Gemini, Grok
+and Cursor are trademarks of their owners.
 
 ## Privacy and the lock screen
 
 Read this before you install. A notification can show:
 
-- the agent's last message, when a turn finishes;
+- the agent's last message, when a turn finishes (not from Cursor);
 - the question it asks you;
 - the tool and command waiting for approval, **with its arguments**, which can
   contain paths, hostnames or secrets;
@@ -45,9 +46,9 @@ may copy them to a paired watch or keep them in notification history.
 
 - Git and Python 3.11 or later. Check `python3 --version` on the PATH used by
   your agents, especially when starting them from a GUI.
-- Any of `claude`, `codex`, `agy`, `grok`. Each is optional; a tool the
-  installer does not find is skipped. Setup detects `agy` on `PATH` even
-  before its first launch.
+- Any of `claude`, `codex`, `agy`, `grok`, `cursor-agent`. Each is optional; a
+  tool the installer does not find is skipped. Setup detects `agy` and
+  `cursor-agent` on `PATH` even before their first launch.
 
 ### macOS
 
@@ -93,6 +94,7 @@ The installer edits only user-level files, and only its own entries:
 | Codex | `~/.codex/hooks.json`, `config.toml` (or `$CODEX_HOME`) | `PermissionRequest`, `request_user_input` | `Stop`; `/review` via `notify` in `config.toml` |
 | Antigravity | `~/.gemini/config/hooks.json` | `ask_question` only: its hooks have no permission event | `Stop`; errors too, cancels never |
 | Grok Build | runs the Claude file's hooks | permission prompt, `ask_user_question` | `Stop`; `StopFailure` errors too, cancels never |
+| Cursor CLI | `~/.cursor/hooks.json` | nothing: it runs no hook for a question or an approval | `stop`, in the terminal UI only; errors too, cancels never |
 
 - It recognises its entries by their command (`python3 … agent-notify.py
   <tool> <event>`), wherever the script lives. Re-running it after you move
@@ -122,6 +124,25 @@ The installer edits only user-level files, and only its own entries:
   `CLAUDE_CONFIG_DIR` points elsewhere, both files are wired. Grok's runs are
   titled "Grok". The installer never writes Grok's own hook files. With
   `[compat.claude] hooks = false`, Grok sends no notifications.
+- Cursor ignores its whole hooks file if one thing in it is wrong. The installer
+  refuses a file without a valid `version`, because adding one would switch on
+  hooks that never ran. It also refuses comments, which Cursor allows.
+  - An event Cursor 2026.12.23 does not know is reported and kept: a newer Cursor
+    may know it. If it is a typo, Cursor runs none of the file's hooks. The same
+    goes for a setting that version rejects, such as `"timeout": 0`; it is named
+    like `stop[0].timeout`. A `matcher` that does not compile is not detected.
+  - Cursor takes `//` and `/*…*/` for comments even inside a command. The installer
+    writes such a slash as `\u002f`, the same text in JSON. It refuses a file where
+    Cursor already misreads a command; escape those slashes yourself after checking
+    that you want the command to run.
+- Cursor also runs the hooks in `~/.claude/settings.json`. The Claude entries stay
+  quiet there, so a turn is reported once, as Cursor's.
+- **Wiring Cursor switches on other Claude hooks.** Cursor runs Claude's
+  `UserPromptSubmit` and `Stop` hooks only once its own file has hooks for the same
+  moments, as these entries do. Any others you have in `~/.claude/settings.json`, or in
+  a project's `.claude/settings.json` or `settings.local.json`, then run in Cursor
+  too. The installer names the events it finds in the first of these files. Cursor
+  ignores `CLAUDE_CONFIG_DIR` and Claude's `disableAllHooks`.
 
 ## Behaviour
 
@@ -129,6 +150,16 @@ The installer edits only user-level files, and only its own entries:
   Claude's and Grok's API errors (`StopFailure`) alert at once, however short
   the turn. An Antigravity turn that ends in an error reports it, after the
   same 30 seconds. A turn you cancelled in Antigravity stays quiet.
+- A finished Cursor turn shows the project and duration, without the last message:
+  Cursor stores the model's hidden reasoning in the same text as its answer.
+- A failed Cursor turn alerts at once, with Cursor's error text, or after a second
+  if Cursor's transcript does not say how it ended. A cancelled one stays quiet. A
+  prompt you queue while Cursor works is timed from when you sent it.
+- Cursor turns that did not start with a prompt of yours report only a failure:
+  `!command`, `/summarize`, building a plan, finished background work and follow-ups
+  from other `stop` hooks. Cursor does not say when they started. `cursor-agent -p`
+  runs no hook at a turn's end, and nothing is sent while Cursor is still trying
+  to reconnect. The desktop app is untested.
 - Claude and Grok stay quiet the first time a turn ends with background
   work in flight. When the work finishes, you get the total duration
   ("after 2h00m in total"), even if you submitted more prompts meanwhile.
@@ -152,7 +183,7 @@ The installer edits only user-level files, and only its own entries:
   keeps the wait open until it finishes. Grok's waits are sent at once.
   See [docs/harnesses.md](docs/harnesses.md).
 - A hook never fails the agent's turn: every error exits 0, and Antigravity
-  always gets a JSON reply. If Antigravity sends a question without a
+  and Cursor always get a JSON reply. If Antigravity sends a question without a
   recognizable tool name, the hook cannot safely allow it and the question
   may be denied. A stuck notifier is killed after 5 seconds with
   its process group.
@@ -196,9 +227,9 @@ or turn hooks off in the tool itself (Claude's `disableAllHooks`).
 
 ## Files
 
-- `agent-notify.py`: the hook. Turn timers, Claude session timestamps and
-  Codex delivery markers live in `$XDG_STATE_HOME/agent-notify/`; entries
-  older than two days are pruned.
+- `agent-notify.py`: the hook. Turn timers, Claude session timestamps,
+  Codex delivery markers and Cursor cancel markers live in
+  `$XDG_STATE_HOME/agent-notify/`; entries older than two days are pruned.
 - `install-hooks.py`: the installer.
 - `lib/config_edit.py`: safe edits of the harnesses' JSON and TOML files.
 
@@ -216,8 +247,9 @@ See [AGENTS.md](AGENTS.md).
 ## See also
 
 [termux-ai-usages](https://github.com/seanleecoder/termux-ai-usages) shows the
-same four CLIs' plan usage in one ongoing notification, with matching status
-lines. The two are independent: install either or both, in any order.
+plan usage of Claude Code, Codex, Antigravity and Grok Build in one ongoing
+notification, with matching status lines. The two are independent: install
+either or both, in any order.
 
 ## License
 
