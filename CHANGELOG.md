@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Cursor CLI notifies when a turn in its terminal UI finishes or fails, with
+  the project, duration and last message. Cancelled turns stay quiet. It runs no
+  hook for questions, approvals or headless runs. Rerun the installer to wire
+  `~/.cursor/hooks.json`. Until then, a Cursor that ran the Claude file's `Stop`
+  hook goes quiet instead of reporting "Claude finished".
 - The hook runs the notifier itself; `lib/procgroup.py`, the copy of
   agent-check's process library, is gone. A stuck notifier is still killed with
   its process group after 5 seconds or when the hook is cancelled.

@@ -210,6 +210,43 @@ The tests simulate both harnesses' task lists.
   but has no such switch for its own, so tools that run Grok headless can keep
   these hooks out of their turns only while they live in the Claude file.
 
+## Cursor
+
+Seen in Cursor CLI 2026.12.23-045d656 on Termux. "Read" marks what comes from its
+code and was not seen live.
+
+- Cursor loads `~/.cursor/hooks.json`, the project's `.cursor/hooks.json` and the
+  Claude settings files. Its terminal UI runs `beforeSubmitPrompt` and `stop`
+  hooks only if one of the two Cursor files has one for that event. Then it runs
+  the Claude file's too. With only the Claude file, `SessionStart` and
+  `PreToolUse` ran, but `UserPromptSubmit` and `Stop` did not.
+- Every payload has `cursor_version`, so a `claude` hook that finds it stays
+  quiet. `stop` has `workspace_roots` but no `cwd`, and no last message. The
+  message is already the last line of `transcript_path` when `stop` runs.
+  `afterAgentResponse` has it too, but arrives in the same instant as `stop`.
+- `generation_id` names the turn, in `beforeSubmitPrompt` and `stop` alike. A
+  prompt queued during a turn has its own from the moment it is sent.
+- One Ctrl+C sends `stop` twice within about 0.1 s, with `status` `aborted` and
+  then `error`. When the second runs, the transcript ends with
+  `{"type":"turn_ended","status":"aborted",…}`, even for a first prompt cancelled
+  within half a second.
+- A turn that fails by itself sends one `stop` with `status` `error`, after a
+  `turn_ended` line with the error text (read). With the network cut mid-turn,
+  Cursor was still reconnecting after 146 s and had sent no `stop`.
+- No hook runs for the question dialog, not even `preToolUse` with matcher `*`.
+  Claude's `Notification` and `PermissionRequest` are ignored, and Cursor has no
+  event of its own for an approval (read).
+- `cursor-agent -p` ran neither `beforeSubmitPrompt` nor `stop`, from either file.
+- Cursor ignores a hooks file without a positive integer `version` or with an
+  event it doesn't know, and logs an empty reply as a failed hook (read). From
+  the fifth continuation by other hooks it skips a `stop` hook unless its
+  `loop_limit` is `null` (read).
+- Cursor's own notifications are terminal escape sequences for six desktop
+  terminals. In any other, such as Termux, they do nothing (read).
+- Grok reads `~/.cursor/hooks.json` too. Of entries in Cursor's own format it runs
+  only `preToolUse` ones for its shell tool, off by default (its hooks guide), so
+  it never runs these. If that changes, Grok's turns would be reported twice.
+
 ## macOS
 
 On macOS 27.2.1 with Python 3.15.3, the bounded runner submitted a synthetic

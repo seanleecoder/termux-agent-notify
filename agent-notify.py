@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Termux or macOS notification when an agent finishes a turn or needs you.
 
-Hook entry point for Claude Code, Codex, Antigravity and Grok Build:
+Hook entry point for Claude Code, Codex, Antigravity, Grok Build and the Cursor CLI:
 
-    agent-notify.py <claude|codex|antigravity|grok> <event>
+    agent-notify.py <claude|codex|antigravity|grok|cursor> <event>
     agent-notify.py codex turn-complete <json>
 
 Grok runs Claude's user hooks too (`[compat.claude] hooks`, on by default), so a
 `claude` hook started by Grok is Grok's: Grok's hook runner sets GROK_HOOK_EVENT
 on every hook it starts, `~/.claude/settings.json` ones included (seen live,
 grok 2.0.13). Grok has no hook file of its own (see install-hooks.py).
+
+Cursor has a hook file of its own, and runs Claude's user hooks beside it. Those
+stay quiet: Cursor puts cursor_version in every payload, so a `claude` hook that
+finds it leaves the turn to the `cursor` one.
 
     turn-start     a prompt, or Antigravity's first model call of a turn
     turn-end       the turn stopped, or an API error ended it (StopFailure)
@@ -25,14 +29,16 @@ The hook's JSON arrives on stdin; fields() maps each harness's names once.
 install-hooks.py writes the wiring, so the event already says what happened.
 
 A hook must never break the agent: every failure exits 0, and Antigravity, which
-requires a JSON object on stdout, always gets one. Set AGENT_NOTIFY=0 to silence
-it, AGENT_NOTIFY_MIN_SECONDS (default 30) to change how long a turn must run
-before its end is worth a notification, AGENT_NOTIFY_REDACT=1 to send what
-happened without its text (no message, question, command, error or project), and
+requires a JSON object on stdout, always gets one. So does Cursor, which logs an
+empty reply as a failed hook. Set AGENT_NOTIFY=0 to silence it,
+AGENT_NOTIFY_MIN_SECONDS (default 30) to change how long a turn must run before
+its end is worth a notification, AGENT_NOTIFY_REDACT=1 to send what happened
+without its text (no message, question, command, error or project), and
 AGENT_NOTIFY_ID_PREFIX to change the prefix of the Android notification tags.
 AGENT_NOTIFY_BACKEND defaults to auto (osascript on macOS, termux elsewhere).
-Claude and Grok StopFailure alerts skip the duration check. Runs on every
-Antigravity model call, so anything only a delivery needs is imported there.
+Claude and Grok StopFailure alerts and Cursor's failed turns skip the duration
+check. Runs on every Antigravity model call, so anything only a delivery needs is
+imported there.
 
 Claude and Grok park the first start while background work is in flight.
 Later long turns can still notify if only shells or monitors remain. Grok also
@@ -54,7 +60,7 @@ import sys
 import time
 import zlib
 
-NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity', 'grok': 'Grok'}
+NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity', 'grok': 'Grok', 'cursor': 'Cursor'}
 EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice', 'session-start')
 ENDS = ('turn-end', 'turn-complete')
 # Termux:API hands --id to Android as the notification's tag (with int id 0), and
@@ -68,7 +74,8 @@ SETTLE_SECONDS = 20
 MARKER_TTL = 2 * 86400
 # Codex response items for tools the API runs itself: no call_id, no output.
 SERVER_CALLS = ('web_search_call', 'image_generation_call')
-# Bound the transcript bytes examined on each side of a permission event.
+# Bound the transcript bytes examined on each side of a permission event, and at
+# the end of a Cursor transcript.
 TRANSCRIPT_WINDOW = 1024 * 1024
 # A background subagent's permission prompt names neither the subagent nor its
 # call (seen live, Claude Code 2.1.346). Bound the session's transcript scan
@@ -88,6 +95,9 @@ def fields(tool, data):
         session, name, args = data.get('conversationId'), call.get('name'), call.get('args')
     else:
         where = data.get('cwd')
+        if tool == 'cursor':  # Its prompt and stop payloads have no cwd.
+            roots = data.get('workspace_roots')
+            where = roots[0] if isinstance(roots, list) and roots else ''
         # Codex's notify has no session_id: its thread stands in.
         session, name, args = data.get('session_id') or data.get('thread_id'), data.get('tool_name'), data.get('tool_input')
     return str(session or ''), os.path.basename(str(where or '').rstrip('/')), name or '', args
@@ -96,6 +106,12 @@ def fields(tool, data):
 def harness(name):
     """The harness that ran this hook: argv names who wrote it, not who runs it."""
     return 'grok' if name == 'claude' and os.environ.get('GROK_HOOK_EVENT') else name
+
+
+def run_by_cursor(name, data):
+    """Cursor runs Claude's user hooks too, beside its own (seen live, 2026.12.23).
+    The payload says so; the environment could be inherited from a Cursor hook."""
+    return name == 'claude' and bool(data.get('cursor_version'))
 
 
 def digest(tool, session):
@@ -501,6 +517,55 @@ def find(value, pick):
     return ''
 
 
+def tail_entries(path):
+    """The entries at the end of a JSONL transcript, last first. A line that is not
+    a JSON object counts as an empty entry; an unreadable file has none."""
+    try:
+        with open(text(path), 'rb') as transcript:
+            start = max(0, transcript.seek(0, os.SEEK_END) - TRANSCRIPT_WINDOW)
+            transcript.seek(start)
+            block = transcript.read(TRANSCRIPT_WINDOW)
+    except (OSError, ValueError):
+        return
+    if start:
+        block = block.partition(b'\n')[2]  # The first line is clipped.
+    for line in reversed(block.splitlines()):
+        if line.strip():
+            try:
+                yield obj(json.loads(line))
+            except (ValueError, RecursionError):
+                yield {}
+
+
+def cursor_outcome(data):
+    """Cursor's stop payload in the terms message() knows, and whether the turn
+    failed. One Ctrl+C sends two stops, "aborted" and then "error" (seen live,
+    2026.12.23). Cursor writes the turn's end to the transcript before the second,
+    so its last line tells a cancel from a failure. Only the last line: an earlier
+    turn's cancel must not hide this one's failure."""
+    status = data.get('status')
+    end = next(tail_entries(data.get('transcript_path')), {}) if status == 'error' else {}
+    if end.get('type') != 'turn_ended':
+        end = {}
+    if 'aborted' in (status, end.get('status')):
+        return {**data, 'terminationReason': 'USER_CANCELED'}, False
+    return {**data, 'error': text(end.get('error'))}, status == 'error'
+
+
+def cursor_reply(path):
+    """The last thing the assistant said in the turn that just ended. Cursor's stop
+    payload lacks it, but the transcript already has it (seen live, 2026.12.23)."""
+    for entry in tail_entries(path):
+        if entry.get('role') == 'user' or entry.get('type') == 'turn_ended':
+            break  # Beyond this turn.
+        if entry.get('role') == 'assistant':
+            content = obj(entry.get('message')).get('content')
+            parts = [text(obj(part).get('text')) for part in (content if isinstance(content, list) else ())]
+            if any(parts):
+                return ' '.join(filter(None, parts))
+    return ''
+
+
 def clip(content):
     content = ' '.join(str(content).split())
     return content if len(content) <= SNIPPET else content[:SNIPPET - 1] + '…'
@@ -575,6 +640,7 @@ def message(tool, event, data, project, name, args, seconds, review=None, *,
         if stop_failure:
             # Claude's and Grok's error is only a class (rate_limit, …); the detail
             # rides error_details, or the error text in last_assistant_message.
+            # Cursor's is the whole text.
             more = text(data.get('error_details')) or text(data.get('last_assistant_message'))
             error = ': '.join(part for part in (text(error), more) if part)
         return f'{NAMES[tool]} stopped with an error{where}', clip((None if redact else error) or 'See the session.'), True
@@ -582,7 +648,12 @@ def message(tool, event, data, project, name, args, seconds, review=None, *,
     took = f'after {duration(seconds)}{" in total" if total else ""}' if seconds is not None else 'Turn finished'
     if continuing:
         took += ' (background work continues)'
-    last = None if redact else review_summary(review) if review else data.get('last_assistant_message')
+    if redact:
+        last = None
+    elif tool == 'cursor':
+        last = cursor_reply(data.get('transcript_path'))
+    else:
+        last = review_summary(review) if review else data.get('last_assistant_message')
     what = 'review finished' if review else 'finished'
     return f'{NAMES[tool]} {what}{where}', clip(f'{took}: {last}' if last else took), False
 
@@ -712,12 +783,18 @@ def main(argv, data):
     if len(argv) not in (3, 4) or argv[1] not in NAMES or argv[2] not in EVENTS:
         print(f'usage: {argv[0]} <{"|".join(NAMES)}> <{"|".join(EVENTS)}> [json]', file=sys.stderr)
         return
+    if run_by_cursor(argv[1], data):
+        return  # The `cursor` hook reports this turn.
     tool, event = harness(argv[1]), argv[2]
     session, project, name, args = fields(tool, data)
     # Codex names its turns: its review thread shares the parent's session, not its turn.
-    key = session if tool == 'grok' else str(data.get('turn_id') or '') or session
+    # Cursor's generation is one turn: a prompt queued during it starts another.
+    turn = data.get('generation_id' if tool == 'cursor' else 'turn_id')
+    key = session if tool == 'grok' else str(turn or '') or session
     stop_failure = (event == 'turn-end' and tool in ('claude', 'grok')
                     and data.get('hook_event_name') == 'StopFailure')
+    if tool == 'cursor' and event == 'turn-end':
+        data, stop_failure = cursor_outcome(data)
     active, paused = start_markers(tool, key, data)
     if event == 'session-start':
         # A Claude startup or resume is a new process: the last one's background
@@ -847,4 +924,6 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'antigravity':
         event = sys.argv[2] if len(sys.argv) > 2 else ''
         print(json.dumps(antigravity_reply(event, payload)))
+    elif len(sys.argv) > 1 and (sys.argv[1] == 'cursor' or run_by_cursor(sys.argv[1], payload)):
+        print('{}')  # Asks for nothing: the prompt goes on, a stop stays a stop.
     sys.exit(0)

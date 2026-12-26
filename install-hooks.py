@@ -4,7 +4,7 @@
     install-hooks.py [--remove]
 
 Claude Code: ~/.claude/settings.json   Codex: ~/.codex/hooks.json
-Antigravity: ~/.gemini/config/hooks.json
+Antigravity: ~/.gemini/config/hooks.json   Cursor: ~/.cursor/hooks.json
 Codex /review: top-level `notify` in ~/.codex/config.toml, since Codex runs no
 Stop hook for a review thread. Set only where there is none: edited as text so
 comments survive, and refused unless re-parsing shows exactly that change.
@@ -17,6 +17,11 @@ as `grok`. It matches ask_user_question there. Grok gets no hook file of its
 own: Grok has no switch that disables its own hook files per process, whereas
 it can turn the Claude file's hooks off (GROK_CLAUDE_HOOKS_ENABLED=false), so
 tools that run Grok headless can keep notifications out of their turns.
+
+Cursor runs the Claude file's hooks beside its own, but its terminal UI skips them
+at a turn's start and end unless ~/.cursor/hooks.json or the project's has hooks
+for those events too (2026.12.23). So it gets entries of its own, and
+agent-notify.py silences the Claude ones there.
 
 User-level on purpose: a notification is about you, not a project, and none of
 these files is in a repo. An entry is ours when its command runs a script named
@@ -42,7 +47,7 @@ import config_edit  # noqa: E402  (lib/, located through HERE above)
 SCRIPT = HERE / 'agent-notify.py'
 SCRIPT_NAME = 'agent-notify.py'
 # agent-notify.py's NAMES and EVENTS; a test keeps them equal.
-TOOLS = ('claude', 'codex', 'antigravity', 'grok')
+TOOLS = ('claude', 'codex', 'antigravity', 'grok', 'cursor')
 EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice', 'session-start')
 ANTIGRAVITY_NAME = 'agent-notify'
 CODEX_NOTIFY = ['python3', '-I', str(SCRIPT), 'codex', 'turn-complete']
@@ -164,6 +169,26 @@ def merge_antigravity(config, remove):
                         flat_events=('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'))
 
 
+def merge_cursor(config, remove):
+    """Cursor ignores the whole file unless "version" is a positive integer and
+    "hooks" an object, so both outlive our entries. Adding a version to a file that
+    has none would switch on hooks that never ran: refuse it instead."""
+    if not remove:
+        version = config.setdefault('version', 1) if not config else config.get('version')
+        if type(version) is not int or version < 1:
+            raise ValueError('"version" is not a positive integer, so Cursor ignores this file')
+    hooks = config.get('hooks')
+    # Without a loop_limit Cursor skips a stop hook once other hooks have continued
+    # the turn five times, and the real end would go unreported.
+    additions = {'beforeSubmitPrompt': handler('cursor', 'turn-start'),
+                 'stop': {**handler('cursor', 'turn-end'), 'loop_limit': None}}
+    merge_events(config, 'hooks', additions, remove,
+                 flat_events={*additions, *(hooks if isinstance(hooks, dict) else ())})
+    if hooks is not None:
+        config.setdefault('hooks', {})
+    return config
+
+
 def json_indent(text):
     """The file's own indentation, from its first indented member: a tab or spaces."""
     match = re.search(r'^(\t| +)(?=")', text, re.MULTILINE)
@@ -230,6 +255,7 @@ def targets(home, remove=False):
     claude = Path(os.environ.get('CLAUDE_CONFIG_DIR') or default)
     codex = Path(os.environ.get('CODEX_HOME') or home / '.codex')
     gemini = home / '.gemini/config'
+    cursor = home / '.cursor'
     has_claude = claude.is_dir() or shutil.which('claude')
     has_grok = (home / '.grok').is_dir() or shutil.which('grok')
     has_codex = codex.is_dir() or shutil.which('codex')
@@ -243,7 +269,9 @@ def targets(home, remove=False):
     return [('claude', settings, has_claude or visit_shared, edit), *grok,
             ('codex', codex / 'hooks.json', has_codex, json_edit(lambda c, r: merge_grouped(c, 'codex', CODEX, r))),
             ('codex-review', codex / 'config.toml', has_codex, codex_notify),
-            ('antigravity', gemini / 'hooks.json', gemini.is_dir() or shutil.which('agy'), json_edit(merge_antigravity))]
+            ('antigravity', gemini / 'hooks.json', gemini.is_dir() or shutil.which('agy'), json_edit(merge_antigravity)),
+            # Cursor finds this file by the home directory alone, whatever CURSOR_CONFIG_DIR says.
+            ('cursor', cursor / 'hooks.json', cursor.is_dir() or shutil.which('cursor-agent'), json_edit(merge_cursor))]
 
 
 def main(argv):

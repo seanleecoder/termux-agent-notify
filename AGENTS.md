@@ -14,8 +14,8 @@ collection is a failure.
 
 ## Rules
 
-- A hook must never fail the agent's turn: every error exits 0, and Antigravity always gets a
-  JSON object on stdout.
+- A hook must never fail the agent's turn: every error exits 0, and Antigravity and Cursor always
+  get a JSON object on stdout.
 - Anything only a delivery needs is imported when delivering: the hook runs on every Antigravity
   model call.
 - The installer changes only entries it recognises as its own, and refuses a file it cannot parse.
