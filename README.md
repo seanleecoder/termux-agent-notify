@@ -127,6 +127,12 @@ The installer edits only user-level files, and only its own entries:
 - Cursor ignores its whole hooks file if one thing in it is wrong. The installer
   refuses a file without a valid `version`, because adding one would switch on
   hooks that never ran. It also refuses comments, which Cursor allows.
+  - An event Cursor 2026.12.23 does not know is reported and kept: a newer Cursor
+    may know it. If it is a typo, Cursor runs none of the file's hooks.
+  - Cursor takes `//` and `/*…*/` for comments even inside a command. The installer
+    writes such a slash as `\u002f`, the same text in JSON. It refuses a file where
+    Cursor already misreads a command; escape those slashes yourself after checking
+    that you want the command to run.
 - Cursor also runs the hooks in `~/.claude/settings.json`. The Claude entries stay
   quiet there, so a turn is reported once, as Cursor's.
 
@@ -207,9 +213,9 @@ or turn hooks off in the tool itself (Claude's `disableAllHooks`).
 
 ## Files
 
-- `agent-notify.py`: the hook. Turn timers, Claude session timestamps and
-  Codex delivery markers live in `$XDG_STATE_HOME/agent-notify/`; entries
-  older than two days are pruned.
+- `agent-notify.py`: the hook. Turn timers, Claude session timestamps,
+  Codex delivery markers and Cursor cancel markers live in
+  `$XDG_STATE_HOME/agent-notify/`; entries older than two days are pruned.
 - `install-hooks.py`: the installer.
 - `lib/config_edit.py`: safe edits of the harnesses' JSON and TOML files.
 

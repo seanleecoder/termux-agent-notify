@@ -229,7 +229,9 @@ code and was not seen live.
 - One Ctrl+C sends `stop` twice within about 0.1 s, with `status` `aborted` and
   then `error`. When the second runs, the transcript ends with
   `{"type":"turn_ended","status":"aborted",…}`, even for a first prompt cancelled
-  within half a second.
+  within half a second. The first stop leaves an `.aborted` marker for its
+  generation, so the second stays quiet even if that line is missing. Only an
+  `error` that came first and without that line would be reported as a failure.
 - A turn that fails by itself sends one `stop` with `status` `error`, after a
   `turn_ended` line with the error text (read). With the network cut mid-turn,
   Cursor was still reconnecting after 146 s and had sent no `stop`.
@@ -238,7 +240,11 @@ code and was not seen live.
   event of its own for an approval (read).
 - `cursor-agent -p` ran neither `beforeSubmitPrompt` nor `stop`, from either file.
 - Cursor ignores a hooks file without a positive integer `version` or with an
-  event it doesn't know, and logs an empty reply as a failed hook (read). From
+  event it doesn't know; it knew 21, listed in `install-hooks.py`. It removes
+  `//…` and `/*…*/` before it parses the file, also inside strings: a URL in a
+  command makes it reject the file, and `echo /*x*/` becomes `echo `. `\u002f`
+  gets through (its parser and validator, run on their own).
+- It logs an empty reply as a failed hook (read). From
   the fifth continuation by other hooks it skips a `stop` hook unless its
   `loop_limit` is `null` (read).
 - Cursor's own notifications are terminal escape sequences for six desktop

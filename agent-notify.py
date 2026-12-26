@@ -125,7 +125,8 @@ def notification_id(tool, session):
 
 
 def marker(tool, key, kind='start'):
-    """<key>.start holds a turn's start time; <key>.stopped says Stop reported the turn."""
+    """<key>.start holds a turn's start time; <key>.stopped says Stop reported the
+    turn; <key>.aborted says you cancelled it."""
     if not key:
         return None
     state = os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state'
@@ -138,7 +139,7 @@ def prune(directory):
     with os.scandir(directory) as entries:
         for entry in entries:
             try:
-                if entry.name.endswith(('.start', '.stopped', '.session')) and entry.stat().st_mtime < cutoff:
+                if entry.name.endswith(('.start', '.stopped', '.session', '.aborted')) and entry.stat().st_mtime < cutoff:
                     os.unlink(entry.path)
             except FileNotFoundError:
                 continue  # Another hook pruned it first.
@@ -537,17 +538,27 @@ def tail_entries(path):
                 yield {}
 
 
-def cursor_outcome(data):
+def cursor_outcome(data, aborted):
     """Cursor's stop payload in the terms message() knows, and whether the turn
     failed. One Ctrl+C sends two stops, "aborted" and then "error" (seen live,
-    2026.12.23). Cursor writes the turn's end to the transcript before the second,
-    so its last line tells a cancel from a failure. Only the last line: an earlier
-    turn's cancel must not hide this one's failure."""
+    2026.12.23), so the first leaves word in the generation's `aborted` marker. It
+    stays until pruned: any later stop of that generation is the same cancel.
+    Without it (the "error" came first, or no generation) the transcript's last
+    line tells a cancel from a failure. Only the last line: an earlier turn's
+    cancel must not hide this one's failure."""
     status = data.get('status')
-    end = next(tail_entries(data.get('transcript_path')), {}) if status == 'error' else {}
-    if end.get('type') != 'turn_ended':
-        end = {}
-    if 'aborted' in (status, end.get('status')):
+    cancelled = status == 'aborted'
+    end = {}
+    if cancelled and aborted:
+        put(aborted)
+    elif status == 'error':
+        cancelled = bool(aborted) and aborted.exists()
+        if not cancelled:
+            end = next(tail_entries(data.get('transcript_path')), {})
+            if end.get('type') != 'turn_ended':
+                end = {}
+            cancelled = end.get('status') == 'aborted'
+    if cancelled:
         return {**data, 'terminationReason': 'USER_CANCELED'}, False
     return {**data, 'error': text(end.get('error'))}, status == 'error'
 
@@ -794,7 +805,8 @@ def main(argv, data):
     stop_failure = (event == 'turn-end' and tool in ('claude', 'grok')
                     and data.get('hook_event_name') == 'StopFailure')
     if tool == 'cursor' and event == 'turn-end':
-        data, stop_failure = cursor_outcome(data)
+        # Never keyed by the session: that would silence its next failure too.
+        data, stop_failure = cursor_outcome(data, marker(tool, str(turn or ''), 'aborted'))
     active, paused = start_markers(tool, key, data)
     if event == 'session-start':
         # A Claude startup or resume is a new process: the last one's background

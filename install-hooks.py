@@ -50,6 +50,13 @@ SCRIPT_NAME = 'agent-notify.py'
 TOOLS = ('claude', 'codex', 'antigravity', 'grok', 'cursor')
 EVENTS = ('turn-start', 'turn-end', 'turn-complete', 'question', 'permission', 'notice', 'session-start')
 ANTIGRAVITY_NAME = 'agent-notify'
+# The events Cursor CLI 2026.12.23-045d656 accepts (its hook validator). One it does
+# not know makes it ignore the whole file.
+CURSOR_EVENTS = frozenset((
+    'beforeShellExecution', 'beforeMCPExecution', 'afterShellExecution', 'afterMCPExecution', 'beforeReadFile',
+    'afterFileEdit', 'beforeTabFileRead', 'afterTabFileEdit', 'stop', 'beforeSubmitPrompt', 'afterAgentResponse',
+    'afterAgentThought', 'sessionStart', 'sessionEnd', 'preCompact', 'subagentStart', 'subagentStop', 'preToolUse',
+    'postToolUse', 'postToolUseFailure', 'workspaceOpen'))
 CODEX_NOTIFY = ['python3', '-I', str(SCRIPT), 'codex', 'turn-complete']
 
 
@@ -195,10 +202,11 @@ def json_indent(text):
     return match.group(1) if match else 2
 
 
-def json_edit(merge):
+def json_edit(merge, encode=lambda new: new):
     """A text edit from a dict merge. No file and nothing to add stays no file. A
     rewrite keeps the file's indentation and writes its text as it is, not as
-    \\u escapes, except where it cannot be UTF-8 (an escaped lone surrogate)."""
+    \\u escapes, except where it cannot be UTF-8 (an escaped lone surrogate) or
+    where encode() escapes more."""
     def edit(text, remove):
         original = config_edit.json_object(text)
         config = merge(copy.deepcopy(original), remove)
@@ -210,10 +218,41 @@ def json_edit(merge):
             new.encode('utf-8')
         except UnicodeEncodeError:
             new = json.dumps(config, indent=indent, allow_nan=False)
+        new = encode(new)
         if config_edit.json_object(new) != config:
             raise ValueError('edit would change more than our hooks; edit it by hand')
         return new + '\n', None
     return edit
+
+
+def cursor_strip(text):
+    """The text as Cursor parses it: it cuts out comments first, also inside strings
+    (parseJSONC, 2026.12.23)."""
+    return re.sub(r'/\*.*?\*/', '', re.sub(r'//[^\n\r\u2028\u2029]*', '', text), flags=re.DOTALL)
+
+
+def cursor_escape(new):
+    """Hide what Cursor would take for a comment: "https:\\u002f/…" is the same JSON."""
+    return re.sub(r'/(?=[/*])', r'\\u002f', new)
+
+
+def cursor_edit(text, remove):
+    """(new text, note). A file that Cursor rejects or misreads because a string holds
+    // or /*…*/ is refused: escaping it would switch on hooks that never ran."""
+    new, _ = json_edit(merge_cursor, cursor_escape)(text, remove)
+    if new != text or not remove:  # A rewrite, or a claim that the file works.
+        try:
+            same = config_edit.json_object(cursor_strip(text)) == config_edit.json_object(text)
+        except ValueError:
+            same = False
+        if not same:
+            raise ValueError('Cursor takes a "//" or "/*…*/" in a string here for a comment; '
+                             'check that hook, then write its slashes as \\u002f')
+    unknown = [] if remove else [e for e in config_edit.json_object(new)['hooks'] if e not in CURSOR_EVENTS]
+    if not unknown:
+        return new, None
+    return new, ('has the notification hooks, but Cursor may ignore the whole file: Cursor 2026.12.23 does not know '
+                 + ', '.join(map(repr, unknown)))
 
 
 def codex_notify(text, remove):
@@ -271,7 +310,7 @@ def targets(home, remove=False):
             ('codex-review', codex / 'config.toml', has_codex, codex_notify),
             ('antigravity', gemini / 'hooks.json', gemini.is_dir() or shutil.which('agy'), json_edit(merge_antigravity)),
             # Cursor finds this file by the home directory alone, whatever CURSOR_CONFIG_DIR says.
-            ('cursor', cursor / 'hooks.json', cursor.is_dir() or shutil.which('cursor-agent'), json_edit(merge_cursor))]
+            ('cursor', cursor / 'hooks.json', cursor.is_dir() or shutil.which('cursor-agent'), cursor_edit)]
 
 
 def main(argv):
