@@ -135,6 +135,12 @@ The installer edits only user-level files, and only its own entries:
     that you want the command to run.
 - Cursor also runs the hooks in `~/.claude/settings.json`. The Claude entries stay
   quiet there, so a turn is reported once, as Cursor's.
+- **Wiring Cursor switches on other Claude hooks.** Cursor runs Claude's
+  `UserPromptSubmit` and `Stop` hooks only once its own file has hooks for the same
+  moments, as these entries do. Any others you have in `~/.claude/settings.json`, or in
+  a project's `.claude/settings.json` or `settings.local.json`, then run in Cursor
+  too. The installer names the events it finds in the first of these files. Cursor
+  ignores `CLAUDE_CONFIG_DIR` and Claude's `disableAllHooks`.
 
 ## Behaviour
 
@@ -142,8 +148,12 @@ The installer edits only user-level files, and only its own entries:
   Claude's and Grok's API errors (`StopFailure`) alert at once, however short
   the turn. An Antigravity turn that ends in an error reports it, after the
   same 30 seconds. A turn you cancelled in Antigravity stays quiet.
-- A failed Cursor turn alerts at once, and a cancelled one stays quiet. A prompt
-  you queue while Cursor works is timed from when you sent it. `cursor-agent -p`
+- A failed Cursor turn alerts at once, or after a second if Cursor's transcript does
+  not say how it ended. A cancelled one stays quiet. A prompt you queue while Cursor
+  works is timed from when you sent it.
+- Cursor turns that did not start with a prompt of yours report only a failure:
+  `!command`, `/summarize`, building a plan, finished background work and follow-ups
+  from other `stop` hooks. Cursor does not say when they started. `cursor-agent -p`
   runs no hook at a turn's end, and nothing is sent while Cursor is still trying
   to reconnect. The desktop app is untested.
 - Claude and Grok stay quiet the first time a turn ends with background

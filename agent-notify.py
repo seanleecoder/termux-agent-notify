@@ -71,6 +71,8 @@ ID_PREFIX = 'agent-notify-'
 NOTIFY_TIMEOUT = 5
 SNIPPET = 140
 SETTLE_SECONDS = 20
+# How long a failed Cursor turn waits for word that it was a cancel.
+CANCEL_WAIT = 1
 MARKER_TTL = 2 * 86400
 # Codex response items for tools the API runs itself: no call_id, no output.
 SERVER_CALLS = ('web_search_call', 'image_generation_call')
@@ -538,6 +540,16 @@ def tail_entries(path):
                 yield {}
 
 
+def appears(path):
+    """Whether another hook writes this marker within CANCEL_WAIT."""
+    deadline = time.monotonic() + CANCEL_WAIT
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def cursor_outcome(data, aborted):
     """Cursor's stop payload in the terms message() knows, and whether the turn
     failed. One Ctrl+C sends two stops, "aborted" and then "error" (seen live,
@@ -545,19 +557,21 @@ def cursor_outcome(data, aborted):
     stays until pruned: any later stop of that generation is the same cancel.
     Without it (the "error" came first, or no generation) the transcript's last
     line tells a cancel from a failure. Only the last line: an earlier turn's
-    cancel must not hide this one's failure."""
+    cancel must not hide this one's failure. Without that line either, the first
+    stop's hook may just be slower than this one: give it a moment. Cursor does
+    not wait for the hook of a failed turn."""
     status = data.get('status')
-    cancelled = status == 'aborted'
-    end = {}
-    if cancelled and aborted:
+    if status == 'aborted' and aborted:
         put(aborted)
-    elif status == 'error':
-        cancelled = bool(aborted) and aborted.exists()
-        if not cancelled:
-            end = next(tail_entries(data.get('transcript_path')), {})
-            if end.get('type') != 'turn_ended':
-                end = {}
+    cancelled = status == 'aborted' or bool(aborted and aborted.exists())
+    end = {}
+    if status == 'error' and not cancelled:
+        end = next(tail_entries(data.get('transcript_path')), {})
+        if end.get('type') == 'turn_ended':
             cancelled = end.get('status') == 'aborted'
+        else:
+            end = {}
+            cancelled = bool(aborted) and appears(aborted)
     if cancelled:
         return {**data, 'terminationReason': 'USER_CANCELED'}, False
     return {**data, 'error': text(end.get('error'))}, status == 'error'
@@ -872,8 +886,10 @@ def main(argv, data):
     if event in ENDS:
         seconds, total = elapsed(active, None if stop_failure or continuing else paused,
                                  keep_active=stopped is not None)
-        if seconds is None and (crons or continuing):
-            # A /loop tick or background wake may have no submit of its own.
+        if seconds is None and (crons or continuing or (tool == 'cursor' and not stop_failure)):
+            # A /loop tick or background wake may have no submit of its own. Nor do
+            # the turns Cursor starts without a prompt (`!command`, /summarize, a plan
+            # build, a stop hook's follow-up), and nothing says how long they ran.
             return
     note = None
     if os.environ.get('AGENT_NOTIFY', '1') != '0':

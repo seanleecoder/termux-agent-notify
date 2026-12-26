@@ -21,7 +21,8 @@ tools that run Grok headless can keep notifications out of their turns.
 Cursor runs the Claude file's hooks beside its own, but its terminal UI skips them
 at a turn's start and end unless ~/.cursor/hooks.json or the project's has hooks
 for those events too (2026.12.23). So it gets entries of its own, and
-agent-notify.py silences the Claude ones there.
+agent-notify.py silences the Claude ones there. Anyone else's Claude hooks for
+those events start running in Cursor with them, so the installer names them.
 
 User-level on purpose: a notification is about you, not a project, and none of
 these files is in a repo. An entry is ours when its command runs a script named
@@ -185,8 +186,8 @@ def merge_cursor(config, remove):
         if type(version) is not int or version < 1:
             raise ValueError('"version" is not a positive integer, so Cursor ignores this file')
     hooks = config.get('hooks')
-    # Without a loop_limit Cursor skips a stop hook once other hooks have continued
-    # the turn five times, and the real end would go unreported.
+    # Without "loop_limit": null Cursor skips a stop hook once other hooks have
+    # continued the turn five times, and a failure or cancel then would go unseen.
     additions = {'beforeSubmitPrompt': handler('cursor', 'turn-start'),
                  'stop': {**handler('cursor', 'turn-end'), 'loop_limit': None}}
     merge_events(config, 'hooks', additions, remove,
@@ -234,6 +235,23 @@ def cursor_strip(text):
 def cursor_escape(new):
     """Hide what Cursor would take for a comment: "https:\\u002f/…" is the same JSON."""
     return re.sub(r'/(?=[/*])', r'\\u002f', new)
+
+
+def claude_hooks_in_cursor(home):
+    """The events with someone else's hooks in the Claude file that Cursor runs only
+    beside an entry in its own file, which merge_cursor() adds. Cursor reads this
+    file whatever CLAUDE_CONFIG_DIR says."""
+    try:
+        config = config_edit.json_object(config_edit.read(home / '.claude/settings.json') or '')
+    except (OSError, ValueError):
+        return []  # No reason to leave Cursor unwired.
+    hooks = config.get('hooks')
+    found = []
+    for event in ('UserPromptSubmit', 'Stop'):
+        entries = hooks.get(event) if isinstance(hooks, dict) else None
+        if isinstance(entries, list) and any(isinstance(e, dict) and e.get('hooks') for e in without_ours(entries)):
+            found.append(event)
+    return found
 
 
 def cursor_edit(text, remove):
@@ -337,9 +355,12 @@ def main(argv):
             continue
         if note:
             print(f'  notify: {name} {path} {note}')
-            continue
-        verb = 'removed from' if remove else 'wired into'
-        print(f'  notify: {name} {verb} {path}' + ('' if changed else ' (unchanged)'))
+        else:
+            verb = 'removed from' if remove else 'wired into'
+            print(f'  notify: {name} {verb} {path}' + ('' if changed else ' (unchanged)'))
+        if name == 'cursor' and not remove and (events := claude_hooks_in_cursor(Path.home())):
+            print(f'  notify: these entries make cursor run your other {" and ".join(events)} hooks in '
+                  '~/.claude/settings.json too')
         if name == 'codex' and changed and not remove:
             print('  notify: codex runs new hooks only after you approve them: open codex and accept the review')
     return 1 if failed else 0

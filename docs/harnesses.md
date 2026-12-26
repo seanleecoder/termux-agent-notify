@@ -218,20 +218,28 @@ code and was not seen live.
 - Cursor loads `~/.cursor/hooks.json`, the project's `.cursor/hooks.json` and the
   Claude settings files. Its terminal UI runs `beforeSubmitPrompt` and `stop`
   hooks only if one of the two Cursor files has one for that event. Then it runs
-  the Claude file's too. With only the Claude file, `SessionStart` and
-  `PreToolUse` ran, but `UserPromptSubmit` and `Stop` did not.
+  the Claude files' too, whoever wrote them. With only the Claude file,
+  `SessionStart` and `PreToolUse` ran, but `UserPromptSubmit` and `Stop` did not.
+  It finds the user's Claude file by the home directory, not `CLAUDE_CONFIG_DIR`,
+  and runs its hooks even with Claude's `disableAllHooks` set (read).
 - Every payload has `cursor_version`, so a `claude` hook that finds it stays
   quiet. `stop` has `workspace_roots` but no `cwd`, and no last message. The
   message is already the last line of `transcript_path` when `stop` runs.
   `afterAgentResponse` has it too, but arrives in the same instant as `stop`.
 - `generation_id` names the turn, in `beforeSubmitPrompt` and `stop` alike. A
   prompt queued during a turn has its own from the moment it is sent.
+- `beforeSubmitPrompt` runs only for a submitted prompt. `!command`, `/summarize`, a
+  plan build, finished background work and a follow-up from another `stop` hook each
+  get a new `generation_id` and then a `stop` (read). That `stop` has no start time or
+  duration and does not say what ran, so it is reported only if it failed.
 - One Ctrl+C sends `stop` twice within about 0.1 s, with `status` `aborted` and
   then `error`. When the second runs, the transcript ends with
   `{"type":"turn_ended","status":"aborted",…}`, even for a first prompt cancelled
   within half a second. The first stop leaves an `.aborted` marker for its
-  generation, so the second stays quiet even if that line is missing. Only an
-  `error` that came first and without that line would be reported as a failure.
+  generation, so any later one stays quiet even if that line is missing. The two hooks
+  run side by side, and Cursor waits for neither (read). So an `error` that finds
+  neither marker nor `turn_ended` line waits up to a second for the marker. Only a
+  cancel whose marker takes longer would be reported as a failure.
 - A turn that fails by itself sends one `stop` with `status` `error`, after a
   `turn_ended` line with the error text (read). With the network cut mid-turn,
   Cursor was still reconnecting after 146 s and had sent no `stop`.
