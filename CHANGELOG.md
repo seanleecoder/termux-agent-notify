@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- The Cursor CLI notifies when a turn in its terminal UI finishes or fails, with
-  the project, duration and last message. Cancelled turns stay quiet, and turns
+- The Cursor CLI notifies when a turn in its terminal UI finishes, with the project
+  and duration, or fails, with the error. Cancelled turns stay quiet, and turns
   that did not start with a prompt, such as `!command`, report only a failure. It
   runs no hook for questions, approvals or headless runs. Rerun the installer to
   wire `~/.cursor/hooks.json`. Until then, a Cursor that ran the Claude file's

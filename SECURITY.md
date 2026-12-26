@@ -12,8 +12,8 @@ and trusts that user's files and PATH. It does not defend against another
 process running as the same user.
 
 - The hook reads the JSON payload its harness passes and the session transcript
-  the payload names: for a permission wait, and when a Cursor turn finishes or
-  fails. On Android it runs
+  the payload names: for a permission wait, and when a Cursor turn fails. On
+  Android it runs
   `termux-notification`, and the tap action runs `am` and, inside tmux, `tmux`.
 - On macOS the hook passes the title and body as separate arguments to
   `osascript` on PATH. The AppleScript source is fixed. Local process viewers

@@ -520,24 +520,19 @@ def find(value, pick):
     return ''
 
 
-def tail_entries(path):
-    """The entries at the end of a JSONL transcript, last first. A line that is not
-    a JSON object counts as an empty entry; an unreadable file has none."""
+def last_entry(path):
+    """The entry on the last line of a JSONL transcript; {} if the file is unreadable,
+    the line is not a JSON object or it is longer than TRANSCRIPT_WINDOW."""
     try:
         with open(text(path), 'rb') as transcript:
             start = max(0, transcript.seek(0, os.SEEK_END) - TRANSCRIPT_WINDOW)
             transcript.seek(start)
             block = transcript.read(TRANSCRIPT_WINDOW)
-    except (OSError, ValueError):
-        return
-    if start:
-        block = block.partition(b'\n')[2]  # The first line is clipped.
-    for line in reversed(block.splitlines()):
-        if line.strip():
-            try:
-                yield obj(json.loads(line))
-            except (ValueError, RecursionError):
-                yield {}
+        if start:
+            block = block.partition(b'\n')[2]  # The first line is clipped.
+        return obj(json.loads(block.rstrip().rpartition(b'\n')[2]))
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 def appears(path):
@@ -566,7 +561,7 @@ def cursor_outcome(data, aborted):
     cancelled = status == 'aborted' or bool(aborted and aborted.exists())
     end = {}
     if status == 'error' and not cancelled:
-        end = next(tail_entries(data.get('transcript_path')), {})
+        end = last_entry(data.get('transcript_path'))
         if end.get('type') == 'turn_ended':
             cancelled = end.get('status') == 'aborted'
         else:
@@ -575,20 +570,6 @@ def cursor_outcome(data, aborted):
     if cancelled:
         return {**data, 'terminationReason': 'USER_CANCELED'}, False
     return {**data, 'error': text(end.get('error'))}, status == 'error'
-
-
-def cursor_reply(path):
-    """The last thing the assistant said in the turn that just ended. Cursor's stop
-    payload lacks it, but the transcript already has it (seen live, 2026.12.23)."""
-    for entry in tail_entries(path):
-        if entry.get('role') == 'user' or entry.get('type') == 'turn_ended':
-            break  # Beyond this turn.
-        if entry.get('role') == 'assistant':
-            content = obj(entry.get('message')).get('content')
-            parts = [text(obj(part).get('text')) for part in (content if isinstance(content, list) else ())]
-            if any(parts):
-                return ' '.join(filter(None, parts))
-    return ''
 
 
 def clip(content):
@@ -673,10 +654,10 @@ def message(tool, event, data, project, name, args, seconds, review=None, *,
     took = f'after {duration(seconds)}{" in total" if total else ""}' if seconds is not None else 'Turn finished'
     if continuing:
         took += ' (background work continues)'
-    if redact:
+    if redact or tool == 'cursor':
+        # Cursor's stop has no last message, and its transcript joins the reasoning,
+        # which its terminal UI hides, with the answer in one text.
         last = None
-    elif tool == 'cursor':
-        last = cursor_reply(data.get('transcript_path'))
     else:
         last = review_summary(review) if review else data.get('last_assistant_message')
     what = 'review finished' if review else 'finished'
@@ -818,9 +799,6 @@ def main(argv, data):
     key = session if tool == 'grok' else str(turn or '') or session
     stop_failure = (event == 'turn-end' and tool in ('claude', 'grok')
                     and data.get('hook_event_name') == 'StopFailure')
-    if tool == 'cursor' and event == 'turn-end':
-        # Never keyed by the session: that would silence its next failure too.
-        data, stop_failure = cursor_outcome(data, marker(tool, str(turn or ''), 'aborted'))
     active, paused = start_markers(tool, key, data)
     if event == 'session-start':
         # A Claude startup or resume is a new process: the last one's background
@@ -839,6 +817,11 @@ def main(argv, data):
         # tells them from a typed prompt: a parked start stays until a Stop reports it.
         mark_start(tool, active, data)
         return
+    enabled = os.environ.get('AGENT_NOTIFY', '1') != '0'
+    if tool == 'cursor' and event == 'turn-end' and (enabled or data.get('status') == 'aborted'):
+        # Silenced, only a cancel leaves word: nothing else needs the transcript or a
+        # wait. Never keyed by the session: that would silence its next failure too.
+        data, stop_failure = cursor_outcome(data, marker(tool, str(turn or ''), 'aborted'))
     crons = []  # Grok's recurring schedules still listed at this turn's end.
     continuing = False
     if event == 'turn-end' and not stop_failure:
@@ -892,7 +875,7 @@ def main(argv, data):
             # build, a stop hook's follow-up), and nothing says how long they ran.
             return
     note = None
-    if os.environ.get('AGENT_NOTIFY', '1') != '0':
+    if enabled:
         if tool != 'grok' and settles(event, data) and resolved_while_held(tool, data):
             return
         note = message(tool, event, data, project, name, args, seconds,

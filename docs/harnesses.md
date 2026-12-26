@@ -223,9 +223,13 @@ code and was not seen live.
   It finds the user's Claude file by the home directory, not `CLAUDE_CONFIG_DIR`,
   and runs its hooks even with Claude's `disableAllHooks` set (read).
 - Every payload has `cursor_version`, so a `claude` hook that finds it stays
-  quiet. `stop` has `workspace_roots` but no `cwd`, and no last message. The
-  message is already the last line of `transcript_path` when `stop` runs.
-  `afterAgentResponse` has it too, but arrives in the same instant as `stop`.
+  quiet. `stop` has `workspace_roots` but no `cwd`, and no last message.
+- A finished turn is reported without its last message. The last line of
+  `transcript_path` has it when `stop` runs, but Cursor joins the answer and the
+  reasoning, which its terminal UI hides by default, into one text part with nothing
+  to tell them apart; a step may be reasoning alone (read). `afterAgentResponse` gets
+  the answer only, but Cursor does not wait for that hook before it runs `stop`
+  (read), and both arrived in the same instant.
 - `generation_id` names the turn, in `beforeSubmitPrompt` and `stop` alike. A
   prompt queued during a turn has its own from the moment it is sent.
 - `beforeSubmitPrompt` runs only for a submitted prompt. `!command`, `/summarize`, a
@@ -248,7 +252,13 @@ code and was not seen live.
   event of its own for an approval (read).
 - `cursor-agent -p` ran neither `beforeSubmitPrompt` nor `stop`, from either file.
 - Cursor ignores a hooks file without a positive integer `version` or with an
-  event it doesn't know; it knew 21, listed in `install-hooks.py`. It removes
+  event it doesn't know; it knew 21, listed in `install-hooks.py`. `1.0` is an
+  integer to it. One invalid entry has the same effect: an event that is not a list,
+  a `type` other than `command` or `prompt`, a missing `command`, an empty `prompt`
+  or `model`, a `timeout` that is not above 0, a `loop_limit` that is neither a
+  positive integer nor `null`, a `failClosed` that is not a boolean, or a `matcher`
+  that is not a string or does not compile. The installer warns about all but the
+  last. Other fields are ignored, also a `command` in a prompt hook. Cursor removes
   `//…` and `/*…*/` before it parses the file, also inside strings: a URL in a
   command makes it reject the file, and `echo /*x*/` becomes `echo `. `\u002f`
   gets through (its parser and validator, run on their own).

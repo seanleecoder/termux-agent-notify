@@ -177,24 +177,86 @@ def merge_antigravity(config, remove):
                         flat_events=('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'))
 
 
+def positive_integer(value):
+    """JavaScript's reading of a JSON number: 1.0 and 1e2 are integers, true is no
+    number, and what a double cannot hold is infinite."""
+    try:
+        return type(value) in (int, float) and value > 0 and float(value).is_integer()
+    except OverflowError:
+        return False
+
+
 def merge_cursor(config, remove):
     """Cursor ignores the whole file unless "version" is a positive integer and
     "hooks" an object, so both outlive our entries. Adding a version to a file that
-    has none would switch on hooks that never ran: refuse it instead."""
+    has none would switch on hooks that never ran: refuse it instead.
+
+    Its entries are flat, on every event: other fields of an entry, "hooks" included,
+    mean nothing to Cursor and stay. So does a prompt hook with a leftover "command"."""
     if not remove:
         version = config.setdefault('version', 1) if not config else config.get('version')
-        if type(version) is not int or version < 1:
+        if not positive_integer(version):
             raise ValueError('"version" is not a positive integer, so Cursor ignores this file')
-    hooks = config.get('hooks')
     # Without "loop_limit": null Cursor skips a stop hook once other hooks have
     # continued the turn five times, and a failure or cancel then would go unseen.
     additions = {'beforeSubmitPrompt': handler('cursor', 'turn-start'),
                  'stop': {**handler('cursor', 'turn-end'), 'loop_limit': None}}
-    merge_events(config, 'hooks', additions, remove,
-                 flat_events={*additions, *(hooks if isinstance(hooks, dict) else ())})
-    if hooks is not None:
-        config.setdefault('hooks', {})
+    hooks = config.get('hooks', {})
+    if not isinstance(hooks, dict):
+        raise ValueError('"hooks" is not an object')
+    for event, entries in list(hooks.items()):
+        if event in additions:
+            if not isinstance(entries, list):
+                raise ValueError(f'"hooks.{event}" is not a list')
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f'invalid handler in "hooks.{event}"')
+                if 'hooks' in entry and not {'command', 'prompt'} & entry.keys():
+                    raise ValueError(f'unexpected matcher group in "hooks.{event}"')
+        if isinstance(entries, list) and entries:
+            hooks[event] = [e for e in entries if not (ours(e) and e.get('type', 'command') == 'command')]
+            if not hooks[event]:
+                del hooks[event]
+    if not remove:
+        for event, entry in additions.items():
+            hooks.setdefault(event, []).append(entry)
+        config['hooks'] = hooks
     return config
+
+
+def cursor_problems(hooks):
+    """What Cursor CLI 2026.12.23-045d656's validator rejects for certain, as "event[0].field".
+    One such value makes it ignore the whole file. Whether a matcher compiles is left
+    to Cursor: a JavaScript regular expression is not a Python one."""
+    def filled(value):
+        return isinstance(value, str) and bool(value.strip())
+    checks = {'timeout': lambda v: type(v) in (int, float) and v > 0,
+              'loop_limit': lambda v: v is None or positive_integer(v),
+              'failClosed': lambda v: isinstance(v, bool),
+              'matcher': lambda v: isinstance(v, str)}
+    for event, entries in hooks.items():
+        if event not in CURSOR_EVENTS:
+            continue  # Reported by its name.
+        if not isinstance(entries, list):
+            yield event
+            continue
+        for index, entry in enumerate(entries):
+            where = f'{event}[{index}]'
+            if not isinstance(entry, dict):
+                yield where
+                continue
+            kind = entry.get('type', 'command')
+            if kind == 'prompt':
+                if not filled(entry.get('prompt')):
+                    yield f'{where}.prompt'
+                if 'model' in entry and not filled(entry['model']):
+                    yield f'{where}.model'
+            elif kind != 'command':
+                yield f'{where}.type'
+            elif not isinstance(entry.get('command'), str):
+                yield f'{where}.command'
+            yield from (f'{where}.{field}' for field, valid in checks.items()
+                        if field in entry and not valid(entry[field]))
 
 
 def json_indent(text):
@@ -266,11 +328,16 @@ def cursor_edit(text, remove):
         if not same:
             raise ValueError('Cursor takes a "//" or "/*…*/" in a string here for a comment; '
                              'check that hook, then write its slashes as \\u002f')
-    unknown = [] if remove else [e for e in config_edit.json_object(new)['hooks'] if e not in CURSOR_EVENTS]
-    if not unknown:
+    if remove:
         return new, None
-    return new, ('has the notification hooks, but Cursor may ignore the whole file: Cursor 2026.12.23 does not know '
-                 + ', '.join(map(repr, unknown)))
+    hooks = config_edit.json_object(new)['hooks']
+    faults = [f'{verb} {", ".join(names)}' for verb, names in (
+        ('does not know', [repr(event) for event in hooks if event not in CURSOR_EVENTS]),
+        ('rejects', list(cursor_problems(hooks)))) if names]
+    if not faults:
+        return new, None
+    return new, ('has the notification hooks, but Cursor may ignore the whole file: Cursor 2026.12.23 '
+                 + ' and '.join(faults))
 
 
 def codex_notify(text, remove):

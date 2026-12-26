@@ -1178,18 +1178,45 @@ class Cursor(HookHome):
     def shown(self):
         return [(self.option(a, '--title'), self.option(a, '--content'), self.option(a, '--priority')) for a in self.sent()]
 
-    def test_finished_turn_reports_project_duration_and_last_message(self):
+    def test_finished_turn_reports_only_project_and_duration(self):
+        """Cursor writes the answer and its hidden reasoning as one text, or reasoning alone."""
         tool = {'type': 'tool_use', 'name': 'Shell', 'input': {}}
-        path = self.transcript(self.line('user', 'q'), self.line('assistant', 'Looking.', tool),
-                               self.line('assistant', 'All tests', 'pass.'))
-        marker = self.start(240)
-        self.stop(transcript=path)
-        self.assertEqual(self.shown(), [('Cursor finished · my-project', 'after 4m: All tests pass.', 'default')])
-        self.assertEqual(self.option(self.sent()[0], '--group'), 'agent-cursor')
-        self.assertFalse(marker.exists())
+        mixed = self.line('assistant', 'All tests pass.\n\nThe user wants tests. Hidden.')
+        for generation, *entries in [('mixed', mixed), ('reasoning', self.line('assistant', 'Hidden plan.', tool)),
+                                     ('ended', mixed, {'type': 'turn_ended', 'status': 'success'})]:
+            with self.subTest(generation):
+                self.log.unlink(missing_ok=True)
+                marker = self.start(240, generation)
+                self.stop('completed', generation, self.transcript(self.line('user', 'q'), *entries))
+                self.assertEqual(self.shown(), [('Cursor finished · my-project', 'after 4m', 'default')])
+                self.assertEqual(self.option(self.sent()[0], '--group'), 'agent-cursor')
+                self.assertFalse(marker.exists())
         self.start(5)
-        self.stop(transcript=path)  # Short: quiet.
+        self.stop()  # Short: quiet.
         self.assertEqual(len(self.sent()), 1)
+
+    def test_silenced_stop_neither_reads_nor_waits(self):
+        """AGENT_NOTIFY=0 still ends the timer and records a cancel for a later stop."""
+        hook = runpy.run_path(str(NOTIFY), run_name='silence_probe')
+
+        def stop(status, notify):
+            marker = self.start(240)
+            calls = {name: mock.Mock(return_value=value)
+                     for name, value in (('last_entry', {}), ('appears', False), ('send', True))}
+            with mock.patch.dict(os.environ, {**self.env, 'AGENT_NOTIFY': notify}, clear=True), \
+                    mock.patch.dict(hook['main'].__globals__, calls):
+                hook['main'](['x', 'cursor', 'turn-end'], self.payload(transcript='/t', status=status))
+            self.assertFalse(marker.exists())
+            return [name for name, call in calls.items() if call.called]
+        self.assertEqual(stop('error', '1'), ['last_entry', 'appears', 'send'])  # Probe: these are the calls.
+        self.assertEqual(stop('error', '0'), [])
+        self.assertEqual(stop('completed', '0'), [])
+        self.assertEqual(list(self.markers().glob('*.aborted')), [])
+        self.assertEqual(stop('aborted', '0'), [])
+        self.assertEqual(len(list(self.markers().glob('*.aborted'))), 1)
+        self.stop('error')  # Switched on in between: known as a cancel.
+        self.stop('error', 'g2', AGENT_NOTIFY='0')
+        self.assertEqual(self.sent(), [])
 
     def test_queued_prompt_keeps_both_timers(self):
         self.start(250, 'g1')
@@ -1287,25 +1314,14 @@ class Cursor(HookHome):
                 self.stop('error', None, transcript)
                 self.assertEqual([content for _, content, _ in self.shown()], [no_text])
 
-    def test_unusable_transcript_leaves_the_message_out(self):
-        reply = self.line('assistant', 'Old answer.')
-        for label, entries in [('earlier turn', [reply, {'type': 'turn_ended', 'status': 'success'}]),
-                               ('no reply yet', [reply, self.line('user', 'q')]),
-                               ('corrupt', ['nonsense', '[1]', '{"role":"assistant","message":4}'])]:
-            with self.subTest(label):
-                self.log.unlink(missing_ok=True)
-                self.start(60)
-                self.stop(transcript=self.transcript(*entries))
-                self.assertEqual([content for _, content, _ in self.shown()], ['after 1m'])
-
     def test_only_the_end_of_a_long_transcript_is_read(self):
         window = runpy.run_path(str(NOTIFY), run_name='window_probe')['TRANSCRIPT_WINDOW']
-        early = self.line('assistant', 'Too far back.')
-        for padding, content in [(10, 'after 1m: Too far back.'), (window, 'after 1m')]:
-            with self.subTest(padding=padding):
+        failed = {'type': 'turn_ended', 'status': 'error', 'error': 'Overloaded'}
+        for label, entries, content in [('early lines', [{'pad': 'x' * window}, failed], 'Overloaded'),
+                                        ('one long line', [{**failed, 'pad': 'x' * window}], 'See the session.')]:
+            with self.subTest(label):
                 self.log.unlink(missing_ok=True)
-                self.start(60)
-                self.stop(transcript=self.transcript(early, {'pad': 'x' * padding}))
+                self.stop('error', None, self.transcript(*entries))
                 self.assertEqual([content for _, content, _ in self.shown()], [content])
 
     def test_claude_hooks_run_by_cursor_leave_the_turn_to_its_own(self):
@@ -1345,7 +1361,7 @@ class Cursor(HookHome):
         self.stop(transcript=self.transcript(self.line('assistant', 'Done.')), AGENT_NOTIFY_BACKEND='osascript')
         error, done = self.sent()
         self.assertEqual(error[-2:], ['Cursor stopped with an error · my-project', 'account 42'])
-        self.assertEqual(done[-2:], ['Cursor finished · my-project', 'after 1m: Done.'])
+        self.assertEqual(done[-2:], ['Cursor finished · my-project', 'after 1m'])
         self.assertIn('sound name "Glass"', error[1])
         self.assertNotIn('sound name', done[1])
 
@@ -1666,6 +1682,7 @@ class Installer(Home):
         for original in ('// mine\n{"version": 1, "hooks": {}}', json.dumps({'hooks': {'stop': [entry]}}),
                          *(json.dumps({'version': version, 'hooks': {}}) for version in (0, True, '1', 1.5, None)),
                          json.dumps({'version': 1, 'hooks': {'stop': [{'hooks': [entry]}]}}),
+                         *('{"version": %s, "hooks": {}}' % version for version in ('-1', '1e500', '1e-1', '1' + '0' * 400)),
                          json.dumps({'version': 1, 'hooks': []}), '{"version": 1, "version": 1}'):
             with self.subTest(original=original):
                 self.cursor.write_text(original)
@@ -1679,6 +1696,69 @@ class Installer(Home):
             entry, {'command': 'python3 -I /old/agent-notify.py cursor turn-end'}]}}))
         self.install('--remove').check_returncode()
         self.assertEqual(json.loads(self.cursor.read_text()), {'hooks': {'stop': [entry]}})
+
+    def test_cursor_versions_that_javascript_calls_integers_are_kept(self):
+        for version in ('1.0', '2.0', '1e0', '1E2'):
+            with self.subTest(version):
+                self.cursor.write_text('{"version": %s, "hooks": {"stop": [{"command": "x", "loop_limit": 2.0}]}}' % version)
+                self.assertIn('cursor wired into', self.install().stdout)
+                installed = self.cursor.read_text()
+                self.assertIn(f'"version": {float(version)},', installed)
+                self.assertIn('(unchanged)', next(line for line in self.install().stdout.splitlines() if ' cursor ' in line))
+                self.install('--remove').check_returncode()
+                self.assertIn(f'"version": {float(version)},', self.cursor.read_text())
+
+    def test_only_active_cursor_commands_are_ours(self):
+        """Cursor ignores the "command" of a prompt hook and the "hooks" of any entry."""
+        stale = {'command': 'python3 -I /old/agent-notify.py cursor turn-end'}
+        kept = [{'type': 'prompt', 'prompt': 'Safe?', 'model': 'm', 'timeout': 5, **stale},
+                {'command': 'say-done', 'hooks': [stale]}, {'type': 'prompt', 'prompt': 'Done?', 'hooks': []}]
+        events = ('stop', 'beforeSubmitPrompt', 'preToolUse')
+        self.cursor.write_text(json.dumps({'version': 1, 'hooks': {
+            event: [stale, *kept, {'type': 'command', **stale}] for event in events}}))
+        for _ in range(2):
+            self.assertIn('cursor wired into', self.install().stdout)
+            hooks = json.loads(self.cursor.read_text())['hooks']
+            self.assertEqual([hooks[event][:3] for event in events], [kept] * 3)
+            self.assertEqual([len(hooks[event]) for event in events], [4, 4, 3])
+        self.install('--remove').check_returncode()
+        self.assertEqual(json.loads(self.cursor.read_text())['hooks'], dict.fromkeys(events, kept))
+
+    # Checked against the validator of Cursor CLI 2026.12.23-045d656, run on its own.
+    CURSOR_REJECTS = [
+        ('timeout', {'timeout': 0}), ('timeout', {'timeout': '5'}), ('timeout', {'timeout': None}),
+        ('timeout', {'timeout': True}), ('loop_limit', {'loop_limit': 0}), ('loop_limit', {'loop_limit': 1.5}),
+        ('loop_limit', {'loop_limit': True}), ('failClosed', {'failClosed': None}), ('matcher', {'matcher': None}),
+        ('type', {'type': 'http'}), ('type', {'type': None}), ('command', {'command': 3}),
+        ('prompt', {'type': 'prompt'}), ('prompt', {'type': 'prompt', 'prompt': ' '}),
+        ('model', {'type': 'prompt', 'prompt': 'p', 'model': ''})]
+    CURSOR_ACCEPTS = [
+        {'timeout': 0.5}, {'loop_limit': None}, {'loop_limit': 2.0}, {'failClosed': False}, {'matcher': ''},
+        {'matcher': 'Shell'}, {'command': ''}, {'model': 3, 'prompt': 4, 'unheard_of': []},
+        {'type': 'prompt', 'prompt': 'p', 'command': 7}]
+
+    def test_settings_cursor_rejects_are_reported_and_kept(self):
+        def told(*args):
+            result = self.install(*args)
+            result.check_returncode()
+            [line] = [line for line in result.stdout.splitlines() if ' cursor ' in line]
+            return line
+        good = [{'command': 'x', **fields} for fields in self.CURSOR_ACCEPTS]
+        self.cursor.write_text(json.dumps({'version': 1, 'hooks': {'preToolUse': good, 'sessionEnd': []}}))
+        self.assertIn('cursor wired into', told())
+        bad = [{'command': 'x', **fields} for _, fields in self.CURSOR_REJECTS] + ['x']
+        foreign = {'preToolUse': bad, 'sessionEnd': None, 'stop': [{'command': 'x', 'timeout': 0}], 'stopp': None}
+        self.cursor.write_text(json.dumps({'version': 1, 'hooks': foreign}))
+        fields = [f'preToolUse[{i}].{field}' for i, (field, _) in enumerate(self.CURSOR_REJECTS)]
+        named = ', '.join([*fields, f'preToolUse[{len(fields)}]', 'sessionEnd', 'stop[0].timeout'])
+        for _ in range(2):  # The rerun changes nothing and still says so.
+            line = told()
+            self.assertTrue(line.endswith(f"Cursor 2026.12.23 does not know 'stopp' and rejects {named}"), line)
+            self.assertNotIn('wired into', line)
+            hooks = json.loads(self.cursor.read_text())['hooks']
+            self.assertEqual({**hooks, 'stop': hooks['stop'][:1]}, {**foreign, 'beforeSubmitPrompt': mock.ANY})
+        self.assertIn('cursor removed from', told('--remove'))
+        self.assertEqual(json.loads(self.cursor.read_text())['hooks'], foreign)
 
     COMMENT_LIKE = ('curl https://example.invalid/a', 'echo /*literal*/', 'ls //*///* /src/repo', 'say \\//x "/*"')
 

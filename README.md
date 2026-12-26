@@ -20,7 +20,7 @@ and Cursor are trademarks of their owners.
 
 Read this before you install. A notification can show:
 
-- the agent's last message, when a turn finishes;
+- the agent's last message, when a turn finishes (not from Cursor);
 - the question it asks you;
 - the tool and command waiting for approval, **with its arguments**, which can
   contain paths, hostnames or secrets;
@@ -128,7 +128,9 @@ The installer edits only user-level files, and only its own entries:
   refuses a file without a valid `version`, because adding one would switch on
   hooks that never ran. It also refuses comments, which Cursor allows.
   - An event Cursor 2026.12.23 does not know is reported and kept: a newer Cursor
-    may know it. If it is a typo, Cursor runs none of the file's hooks.
+    may know it. If it is a typo, Cursor runs none of the file's hooks. The same
+    goes for a setting that version rejects, such as `"timeout": 0`; it is named
+    like `stop[0].timeout`. A `matcher` that does not compile is not detected.
   - Cursor takes `//` and `/*…*/` for comments even inside a command. The installer
     writes such a slash as `\u002f`, the same text in JSON. It refuses a file where
     Cursor already misreads a command; escape those slashes yourself after checking
@@ -148,9 +150,11 @@ The installer edits only user-level files, and only its own entries:
   Claude's and Grok's API errors (`StopFailure`) alert at once, however short
   the turn. An Antigravity turn that ends in an error reports it, after the
   same 30 seconds. A turn you cancelled in Antigravity stays quiet.
-- A failed Cursor turn alerts at once, or after a second if Cursor's transcript does
-  not say how it ended. A cancelled one stays quiet. A prompt you queue while Cursor
-  works is timed from when you sent it.
+- A finished Cursor turn shows the project and duration, without the last message:
+  Cursor stores the model's hidden reasoning in the same text as its answer.
+- A failed Cursor turn alerts at once, with Cursor's error text, or after a second
+  if Cursor's transcript does not say how it ended. A cancelled one stays quiet. A
+  prompt you queue while Cursor works is timed from when you sent it.
 - Cursor turns that did not start with a prompt of yours report only a failure:
   `!command`, `/summarize`, building a plan, finished background work and follow-ups
   from other `stop` hooks. Cursor does not say when they started. `cursor-agent -p`
