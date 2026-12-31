@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Claude no longer reports "background work continues" for turns it starts itself
+  when a background task or subagent finishes. The run is still reported once, in
+  total, when all work is done. Prompts you type meanwhile report as before.
+- A background task that finishes during a Claude turn no longer restarts that
+  turn's timer, which could lose its "finished" alert.
+- Antigravity stays quiet while background commands or subagents run and reports
+  the total when they are done. Its subagents' own turns are no longer reported.
+  A server left running there silences later "finished" alerts in that conversation.
 - The Cursor CLI notifies when a turn in its terminal UI finishes, with the project
   and duration, or fails, with the error. Cancelled turns stay quiet, and turns
   that did not start with a prompt, such as `!command`, report only a failure. It

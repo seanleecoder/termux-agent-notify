@@ -160,13 +160,18 @@ The installer edits only user-level files, and only its own entries:
   from other `stop` hooks. Cursor does not say when they started. `cursor-agent -p`
   runs no hook at a turn's end, and nothing is sent while Cursor is still trying
   to reconnect. The desktop app is untested.
-- Claude and Grok stay quiet the first time a turn ends with background
+- Claude, Grok and Antigravity stay quiet the first time a turn ends with background
   work in flight. When the work finishes, you get the total duration
   ("after 2h00m in total"), even if you submitted more prompts meanwhile.
-  If only shells or monitors remain, later turns that reach the threshold
-  also report their own duration ("after 2m (background work continues)").
-  This way a dev server can't silence every later turn. A pending one-shot
-  Grok wake keeps those turns quiet.
+  In Claude and Grok, if only shells or monitors remain, later turns that reach
+  the threshold also report their own duration ("after 2m (background work
+  continues)"). This way a dev server can't silence every later turn. Turns that
+  Claude starts itself, to pick up finished work, stay quiet, and so do Grok's
+  while a one-shot wake is pending.
+- Antigravity doesn't say what is still running. A dev server you leave running
+  there silences "finished" alerts in that conversation until it stops. Questions
+  still alert, and so do errors after 30 seconds. Its subagents' own turns are
+  not reported.
 - When Claude starts or resumes a session, it drops the previous run's
   timer so the next turn reports its own duration. Rerun the installer once
   after upgrading to wire that `SessionStart` hook. A Grok run left unfinished

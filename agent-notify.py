@@ -40,9 +40,11 @@ Claude and Grok StopFailure alerts and Cursor's failed turns skip the duration
 check. Runs on every Antigravity model call, so anything only a delivery needs is
 imported there.
 
-Claude and Grok park the first start while background work is in flight.
-Later long turns can still notify if only shells or monitors remain. Grok also
-waits for a one-shot schedule. The final Stop reports the run "in total".
+Claude, Grok and Antigravity park the first start while background work is in
+flight, and the final Stop reports the run "in total". Until then Antigravity
+stays quiet: it does not say what still runs. In Claude and Grok a later long
+turn can still notify if only shells or monitors remain, but not a turn Claude
+started itself to hand over finished work. Grok also waits for a one-shot schedule.
 
 A permission wait is held for AGENT_NOTIFY_SETTLE_SECONDS (default 20) first:
 both harnesses fire it before their own approver (Claude's auto-mode classifier,
@@ -168,7 +170,7 @@ def read_marker(path, *, consume=True):
 
 def start_markers(tool, key, data):
     """Active turn and optional paused session, both pruned as .start files."""
-    if tool == 'claude' and key:
+    if tool in ('claude', 'antigravity') and key:
         return marker(tool, key), marker(tool, key, 'paused.start')
     if tool != 'grok' or not key:
         return marker(tool, key), None
@@ -182,26 +184,44 @@ def start_markers(tool, key, data):
     return active, marker(tool, key, 'paused.start')
 
 
-def mark_start(tool, path, data):
+def woken(tool, data):
+    """Whether Claude submitted this prompt itself, to hand over a finished background
+    task or a subagent's report (seen live, 2.1.358)."""
+    return tool == 'claude' and text(data.get('prompt')).startswith(
+        ('<task-notification>', '<agent-message ', '<agent-message>'))
+
+
+def mark_start(tool, path, data, paused=None):
     if not path:
         return
+    prompt = text(data.get('prompt_id')) if tool == 'claude' else ''
+    if woken(tool, data):
+        # Mid-turn, it carries the running turn's prompt_id: that start stands. As a
+        # turn of its own, it belongs to the parked run and has no start. Any other
+        # start here is from a turn you interrupted, which runs no Stop.
+        held = (read_marker(path, consume=False) or '').split()
+        if prompt and held[1:] == [prompt]:
+            return
+        if paused and paused.exists():
+            path.unlink(missing_ok=True)
+            return
     # Antigravity has no once-per-prompt event, only once-per-model-call; the
     # turn's first call is numbered 0 (seen live, agy 1.3.4).
     if tool == 'antigravity' and data.get('invocationNum') not in (0, None) and path.exists():
         return
-    put(path, str(time.time()))
+    put(path, f'{time.time()} {prompt}'.rstrip())
 
 
-def elapsed(path, paused=None, *, keep_active=False):
+def elapsed(path, paused=None, *, keep_active=False, keep_paused=False):
     """(seconds since the run started or None when unknown, whether that start was
     parked across a pause). A parked start wins: a wake's own
     submit wrote the active one, and the run began before it."""
     active = read_marker(path, consume=not keep_active)
-    held = read_marker(paused)
+    held = read_marker(paused, consume=not keep_paused)
     for start, parked in ((held, True), (active, False)):
         try:
-            return max(0.0, time.time() - float(start)), parked
-        except (TypeError, ValueError):
+            return max(0.0, time.time() - float(start.split()[0])), parked
+        except (AttributeError, IndexError, ValueError):
             continue
     return None, False
 
@@ -799,6 +819,9 @@ def main(argv, data):
     key = session if tool == 'grok' else str(turn or '') or session
     stop_failure = (event == 'turn-end' and tool in ('claude', 'grok')
                     and data.get('hook_event_name') == 'StopFailure')
+    if tool == 'antigravity' and event in ('turn-start', 'turn-end') \
+            and text(data.get('rootConversationId')) not in ('', session):
+        return  # A subagent's own loop (seen live, agy 1.6.4): the root conversation reports.
     active, paused = start_markers(tool, key, data)
     if event == 'session-start':
         # A Claude startup or resume is a new process: the last one's background
@@ -815,16 +838,19 @@ def main(argv, data):
     if event == 'turn-start':
         # Grok's auto-wakes run UserPromptSubmit too (hooks guide), and nothing in it
         # tells them from a typed prompt: a parked start stays until a Stop reports it.
-        mark_start(tool, active, data)
+        mark_start(tool, active, data, paused)
         return
     enabled = os.environ.get('AGENT_NOTIFY', '1') != '0'
     if tool == 'cursor' and event == 'turn-end' and (enabled or data.get('status') == 'aborted'):
         # Silenced, only a cancel leaves word: nothing else needs the transcript or a
         # wait. Never keyed by the session: that would silence its next failure too.
         data, stop_failure = cursor_outcome(data, marker(tool, str(turn or ''), 'aborted'))
+    # Antigravity says only that something still runs, not what (seen live, agy 1.6.4).
+    busy = tool == 'antigravity' and data.get('fullyIdle') is False
+    failed = stop_failure or (busy and (data.get('terminationReason') == 'ERROR' or bool(data.get('error'))))
     crons = []  # Grok's recurring schedules still listed at this turn's end.
     continuing = False
-    if event == 'turn-end' and not stop_failure:
+    if event == 'turn-end' and not failed:
         if tool == 'grok' and data.get('reason') not in (None, '', 'end_turn'):
             return  # Extra Stop at session close (channel_closed, shutdown).
         listed = data.get('sessionCrons') if tool == 'grok' else None
@@ -834,16 +860,16 @@ def main(argv, data):
         # say it recurs counts as one-shot.
         one_shot = any(obj(cron).get('recurring') is not True for cron in crons)
         groups = [data[k] for k in ('background_tasks', 'backgroundTasks') if data.get(k)]
-        if groups or one_shot:
+        if groups or one_shot or busy:
             if not paused:
                 return
             if not paused.exists():
                 try:
                     active.replace(paused)
                 except FileNotFoundError:
-                    pass  # A wake without a submit has no start of its own.
+                    pass  # A wake may have no start of its own.
                 return
-            if one_shot or not all(only_shells_or_monitors(group) for group in groups):
+            if one_shot or busy or not all(only_shells_or_monitors(group) for group in groups):
                 active.unlink(missing_ok=True)
                 return
             # A watcher must not silence every later prompt. Time this turn
@@ -864,13 +890,14 @@ def main(argv, data):
         if stopped:
             put(stopped)
     # StopFailure doesn't list pending work. Like a mid-run update, it must
-    # leave any parked start for the wake that finally finishes the run.
+    # leave any parked start for the wake that finally finishes the run. So must an
+    # Antigravity error while work still runs, though it is timed from that start.
     seconds, total = None, False
     if event in ENDS:
         seconds, total = elapsed(active, None if stop_failure or continuing else paused,
-                                 keep_active=stopped is not None)
+                                 keep_active=stopped is not None, keep_paused=busy)
         if seconds is None and (crons or continuing or (tool == 'cursor' and not stop_failure)):
-            # A /loop tick or background wake may have no submit of its own. Nor do
+            # A /loop tick or background wake may have no start of its own. Nor do
             # the turns Cursor starts without a prompt (`!command`, /summarize, a plan
             # build, a stop hook's follow-up), and nothing says how long they ran.
             return
