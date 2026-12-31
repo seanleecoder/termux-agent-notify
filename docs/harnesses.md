@@ -81,7 +81,7 @@ no one-shot Grok wake pending, a turn with its own start that meets the
 duration threshold reports "background work continues". The saved start
 still times the final "in total" report. A wake without its own start,
 an unknown task type or a mix with other work stays quiet during the pause.
-Claude's wakes never have one during the pause (see below).
+So does a Claude wake that launched one of the remaining tasks (see below).
 
 Claude's [Stop input](https://code.claude.com/docs/en/hooks#stop-input)
 doesn't say whether a shell will finish. The hook doesn't guess from the
@@ -105,7 +105,13 @@ The tests simulate both harnesses' task lists.
 - Claude runs `UserPromptSubmit` for its own wakes too (seen live, 2.1.358). The
   `prompt` starts with `<task-notification>` for a finished background shell and
   `<agent-message from="…">` for a subagent's report. During a pause such a wake
-  gets no timer, so it stays quiet however long it runs.
+  stays quiet, however long it runs, if it launched a task that still runs: Claude
+  waits again. The saved start keeps the task IDs of the last `Stop` to tell. If
+  only older shells or monitors remain, the work may be done beside a server, so a
+  wake that reaches the threshold reports "background work continues". Of 189 such
+  wakes in one user's transcripts, 179 had launched a shell. The hook can't tell a
+  server from the second of two parallel builds, so the first one's wake can report
+  early. A task without an ID keeps the wake quiet.
 - Work that finishes during a turn submits its notification within that turn, with
   the turn's `prompt_id`; a wake that starts a turn has a new one (seen live,
   2.1.358). The start marker holds the `prompt_id`, so the first keeps the turn's

@@ -165,9 +165,10 @@ The installer edits only user-level files, and only its own entries:
   ("after 2h00m in total"), even if you submitted more prompts meanwhile.
   In Claude and Grok, if only shells or monitors remain, later turns that reach
   the threshold also report their own duration ("after 2m (background work
-  continues)"). This way a dev server can't silence every later turn. Turns that
-  Claude starts itself, to pick up finished work, stay quiet, and so do Grok's
-  while a one-shot wake is pending.
+  continues)"). This way a dev server can't silence every later turn. A turn that
+  Claude starts itself, to pick up finished work, stays quiet if it launched more
+  work that still runs. When one of two parallel builds finishes, its turn can
+  still report early. Grok's turns stay quiet while a one-shot wake is pending.
 - Antigravity doesn't say what is still running. A dev server you leave running
   there silences "finished" alerts in that conversation until it stops. Questions
   still alert, and so do errors after 30 seconds. Its subagents' own turns are

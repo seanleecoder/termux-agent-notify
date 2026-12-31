@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Claude no longer reports "background work continues" for turns it starts itself
-  when a background task or subagent finishes. The run is still reported once, in
-  total, when all work is done. Prompts you type meanwhile report as before.
+- Claude no longer reports "background work continues" for a turn it starts itself,
+  when a background task or subagent finishes, if that turn launched more work that
+  still runs. The run is still reported in total when all work is done. Prompts you
+  type meanwhile report as before, and so does a turn that leaves only older shells
+  or monitors, such as a dev server.
 - A background task that finishes during a Claude turn no longer restarts that
   turn's timer, which could lose its "finished" alert.
 - Antigravity stays quiet while background commands or subagents run and reports

@@ -566,20 +566,36 @@ class Notifier(HookHome):
 
     def test_claude_wake_during_background_work_is_quiet(self):
         # UserPromptSubmit as Claude 2.1.358 runs it for a finished task and a subagent's report.
-        shell = {'background_tasks': [{'type': 'shell', 'status': 'running'}]}
-        def run(prompt, tool='claude', field='background_tasks'):
-            pending = {field: shell['background_tasks']}
+        # Each turn launches the next shell. Without an ID nothing can tell: quiet too.
+        def run(prompt, tool='claude', field='background_tasks', ids=({'id': 'b1'}, {'id': 'b2'})):
+            first, second = ({field: [{'type': 'shell', 'status': 'running', **task}]} for task in ids)
             return self.timeline(
-                tool, (0, 'turn-start', {'prompt_id': 'a', 'prompt': 'Build it'}), (40, 'turn-end', {'prompt_id': 'a', **pending}),
-                (100, 'turn-start', {'prompt_id': 'b', 'prompt': prompt}), (145, 'turn-end', {'prompt_id': 'b', **pending}),
+                tool, (0, 'turn-start', {'prompt_id': 'a', 'prompt': 'Build it'}), (40, 'turn-end', {'prompt_id': 'a', **first}),
+                (100, 'turn-start', {'prompt_id': 'b', 'prompt': prompt}), (145, 'turn-end', {'prompt_id': 'b', **second}),
                 (200, 'turn-start', {'prompt_id': 'c', 'prompt': prompt}), (205, 'turn-end', {'prompt_id': 'c'}))
         update = 'after 45s (background work continues)'
         for prompt in ('<task-notification>\n<task-id>b1</task-id>', '<agent-message from="a1">\n[Subagent hand-back]'):
             with self.subTest(prompt=prompt):
                 self.assertEqual(run(prompt), [None, None, 'after 3m in total'])
+                self.assertEqual(run(prompt, ids=({}, {})), [None, None, 'after 3m in total'])
         # A typed prompt still reports, and so does Grok, whose wakes look like one.
         self.assertEqual(run('And the docs?'), [None, update, 'after 3m in total'])
         self.assertEqual(run('<task-notification>', 'grok', 'backgroundTasks'), [None, update, 'after 3m in total'])
+
+    def test_claude_wake_that_leaves_only_older_shells_reports(self):
+        # A server keeps the run parked: the turn that finishes the work beside it must be heard.
+        server, agent, second = ({'id': i, 'type': t} for i, t in (('s', 'shell'), ('a', 'subagent'), ('z', 'subagent')))
+        def wake(at, seconds, *tasks):
+            turn = {'prompt_id': str(at)}
+            return ((at, 'turn-start', {**turn, 'prompt': '<agent-message from="a">'}),
+                    (at + seconds, 'turn-end', {**turn, 'background_tasks': list(tasks)}))
+        def run(*wakes):
+            return self.timeline('claude', (0, 'turn-start', {'prompt_id': 'p', 'prompt': 'Go'}),
+                                 (40, 'turn-end', {'prompt_id': 'p', 'background_tasks': [server, agent]}), *wakes, *wake(950, 10))
+        update, total = 'after 5m (background work continues)', 'after 16m in total'
+        self.assertEqual(run(*wake(600, 300, server)), [None, update, total])
+        self.assertEqual(run(*wake(600, 10, server)), [None, None, total])
+        self.assertEqual(run(*wake(100, 45, server, second), *wake(600, 300, server)), [None, None, update, total])
 
     def test_claude_notification_within_a_turn_keeps_its_timer(self):
         # A task that finishes mid-turn submits with the turn's own prompt_id (seen live, 2.1.358).
@@ -616,6 +632,10 @@ class Notifier(HookHome):
         # An error alerts, timed from the run's start, and leaves that start for the end.
         failed = {**busy, 'terminationReason': 'ERROR', 'error': 'quota'}
         self.assertEqual(run((100, 'turn-start', start), (103, 'turn-end', failed)), [None, 'quota', total])
+        # So does one that ends the first turn, reported or too short to be.
+        for at, stop, text in ((49, failed, 'quota'), (10, failed, None), (49, {**failed, 'terminationReason': 'USER_CANCELED'}, None)):
+            self.assertEqual(self.timeline('antigravity', (0, 'turn-start', start), (at, 'turn-end', stop),
+                                           (200, 'turn-start', start), (203, 'turn-end', idle)), [text, total])
         cancelled = {**busy, 'terminationReason': 'USER_CANCELED'}
         self.assertEqual(run((100, 'turn-start', start), (140, 'turn-end', cancelled)), [None, None, total])
         # A cancel with nothing left ends the run. An agy that sends no fullyIdle reports each turn.
