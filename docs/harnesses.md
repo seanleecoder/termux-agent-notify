@@ -81,6 +81,7 @@ no one-shot Grok wake pending, a turn with its own start that meets the
 duration threshold reports "background work continues". The saved start
 still times the final "in total" report. A wake without its own start,
 an unknown task type or a mix with other work stays quiet during the pause.
+So does a Claude wake that launched one of the remaining tasks (see below).
 
 Claude's [Stop input](https://code.claude.com/docs/en/hooks#stop-input)
 doesn't say whether a shell will finish. The hook doesn't guess from the
@@ -101,6 +102,21 @@ The tests simulate both harnesses' task lists.
   The hook saves the earliest start separately across pauses and new prompts.
   The first normal `Stop` with no work left reports the total duration once.
   A `StopFailure` alerts immediately and leaves the saved start for a later wake.
+- Claude runs `UserPromptSubmit` for its own wakes too (seen live, 2.1.358). The
+  `prompt` starts with `<task-notification>` for a finished background shell and
+  `<agent-message from="…">` for a subagent's report. During a pause such a wake
+  stays quiet, however long it runs, if it launched a task that still runs: Claude
+  waits again. The saved start keeps the task IDs of the last `Stop` to tell. If
+  only older shells or monitors remain, the work may be done beside a server, so a
+  wake that reaches the threshold reports "background work continues". Of 189 such
+  wakes in one user's transcripts, 179 had launched a shell. The hook can't tell a
+  server from the second of two parallel builds, so the first one's wake can report
+  early. A task without an ID keeps the wake quiet.
+- Work that finishes during a turn submits its notification within that turn, with
+  the turn's `prompt_id`; a wake that starts a turn has a new one (seen live,
+  2.1.358). The start marker holds the `prompt_id`, so the first keeps the turn's
+  timer and the second drops a start left by a turn interrupted with Esc, which
+  runs no `Stop`.
 - `SessionStart` (matcher `startup|resume`) drops that saved start. In a live
   trial (2.1.346), `/exit` with a background task asks to stop it, or to move
   the session to the background. The second continues under a new session ID
@@ -170,6 +186,18 @@ The tests simulate both harnesses' task lists.
 - `PreInvocation` runs on every model call; a turn's first call has
   `invocationNum: 0`. `Stop` carries `terminationReason` (`NO_TOOL_CALL`,
   `ERROR`, `USER_CANCELED`, …).
+- `Stop` has `fullyIdle: false` while background commands or subagents run, and
+  each wake starts again at `invocationNum: 0` (seen live, 1.6.4). The first such
+  `Stop` saves the start and stays quiet, later ones stay quiet too, and the first
+  with `true` reports the total. Nothing says what still runs, so a server left
+  running keeps every later turn in that conversation quiet. An error still alerts
+  and leaves the saved start. Without the field, each turn reports itself.
+- A subagent runs `PreInvocation` and `Stop` hooks of its own, with its own
+  `conversationId`, the main conversation's `rootConversationId`, and
+  `fullyIdle: true` (seen live, 1.6.4). The hook ignores both events and leaves
+  the report to the main conversation. A subagent's question still alerts.
+- A run left unfinished when agy is killed is reported "in total" by the next turn
+  that ends in that conversation, or pruned after 2 days.
 - A question's options come before the question in the tool arguments (seen
   live), so the notifier looks for the `question` key, not the first string.
 

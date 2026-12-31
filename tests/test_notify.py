@@ -547,6 +547,114 @@ class Notifier(HookHome):
                                  ['after 30s (background work continues)'] * 2 + ['after 10m in total'])
                 self.assertFalse(list((self.home / '.local/state/agent-notify').glob('*.start')))
 
+    def timeline(self, tool, *steps):
+        """Each turn-end's notification text, or None when quiet, on a mocked clock.
+        A step is (time, event, payload). No start may outlive the last one."""
+        key = 'conversationId' if tool == 'antigravity' else 'session_id'
+        main, texts = runpy.run_path(str(NOTIFY))['main'], []
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch('time.time') as clock, \
+                mock.patch.dict(main.__globals__, send=mock.Mock(return_value=True)):
+            send = main.__globals__['send']
+            for at, event, payload in steps:
+                clock.return_value = at
+                send.reset_mock()
+                main(['hook', tool, event], {key: 's', **payload})
+                if event == 'turn-end':
+                    texts.append(send.call_args.args[3] if send.called else None)
+        self.assertEqual(list((self.home / '.local/state/agent-notify').glob('*.start')), [])
+        return texts
+
+    def test_claude_wake_during_background_work_is_quiet(self):
+        # UserPromptSubmit as Claude 2.1.358 runs it for a finished task and a subagent's report.
+        # Each turn launches the next shell. Without an ID nothing can tell: quiet too.
+        def run(prompt, tool='claude', field='background_tasks', ids=({'id': 'b1'}, {'id': 'b2'})):
+            first, second = ({field: [{'type': 'shell', 'status': 'running', **task}]} for task in ids)
+            return self.timeline(
+                tool, (0, 'turn-start', {'prompt_id': 'a', 'prompt': 'Build it'}), (40, 'turn-end', {'prompt_id': 'a', **first}),
+                (100, 'turn-start', {'prompt_id': 'b', 'prompt': prompt}), (145, 'turn-end', {'prompt_id': 'b', **second}),
+                (200, 'turn-start', {'prompt_id': 'c', 'prompt': prompt}), (205, 'turn-end', {'prompt_id': 'c'}))
+        update = 'after 45s (background work continues)'
+        for prompt in ('<task-notification>\n<task-id>b1</task-id>', '<agent-message from="a1">\n[Subagent hand-back]'):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(run(prompt), [None, None, 'after 3m in total'])
+                self.assertEqual(run(prompt, ids=({}, {})), [None, None, 'after 3m in total'])
+        # A typed prompt still reports, and so does Grok, whose wakes look like one.
+        self.assertEqual(run('And the docs?'), [None, update, 'after 3m in total'])
+        self.assertEqual(run('<task-notification>', 'grok', 'backgroundTasks'), [None, update, 'after 3m in total'])
+
+    def test_claude_wake_that_leaves_only_older_shells_reports(self):
+        # A server keeps the run parked: the turn that finishes the work beside it must be heard.
+        server, agent, second = ({'id': i, 'type': t} for i, t in (('s', 'shell'), ('a', 'subagent'), ('z', 'subagent')))
+        def wake(at, seconds, *tasks):
+            turn = {'prompt_id': str(at)}
+            return ((at, 'turn-start', {**turn, 'prompt': '<agent-message from="a">'}),
+                    (at + seconds, 'turn-end', {**turn, 'background_tasks': list(tasks)}))
+        def run(*wakes):
+            return self.timeline('claude', (0, 'turn-start', {'prompt_id': 'p', 'prompt': 'Go'}),
+                                 (40, 'turn-end', {'prompt_id': 'p', 'background_tasks': [server, agent]}), *wakes, *wake(950, 10))
+        update, total = 'after 5m (background work continues)', 'after 16m in total'
+        self.assertEqual(run(*wake(600, 300, server)), [None, update, total])
+        self.assertEqual(run(*wake(600, 10, server)), [None, None, total])
+        self.assertEqual(run(*wake(100, 45, server, second), *wake(600, 300, server)), [None, None, update, total])
+
+    def test_claude_notification_within_a_turn_keeps_its_timer(self):
+        # A task that finishes mid-turn submits with the turn's own prompt_id (seen live, 2.1.358).
+        wake = '<task-notification>\n'
+        self.assertEqual(self.timeline(
+            'claude', (0, 'turn-start', {'prompt_id': 'a', 'prompt': 'Go'}), (290, 'turn-start', {'prompt_id': 'a', 'prompt': wake}),
+            (300, 'turn-end', {'prompt_id': 'a'})), ['after 5m'])
+        # With nothing parked, a wake is a turn of its own: a short one stays quiet.
+        self.assertEqual(self.timeline(
+            'claude', (400, 'turn-start', {'prompt_id': 'b', 'prompt': wake}), (405, 'turn-end', {'prompt_id': 'b'})), [None])
+
+    def test_claude_wake_drops_the_start_of_an_interrupted_turn(self):
+        # Esc runs no Stop: turn b's start must not time the wake that follows it.
+        shell = {'background_tasks': [{'type': 'shell'}]}
+        def run(prompt_id):
+            return self.timeline(
+                'claude', (0, 'turn-start', {'prompt_id': 'a', 'prompt': 'Go'}), (40, 'turn-end', shell),
+                (100, 'turn-start', {'prompt_id': 'b', 'prompt': 'More'}),
+                (900, 'turn-start', {'prompt_id': prompt_id, 'prompt': '<task-notification>'}), (905, 'turn-end', shell),
+                (1000, 'turn-start', {'prompt_id': 'd', 'prompt': '<task-notification>'}), (1003, 'turn-end', {}))
+        self.assertEqual(run('c'), [None, None, 'after 16m in total'])
+        self.assertEqual(run('b'), [None, 'after 13m (background work continues)', 'after 16m in total'])  # Not interrupted.
+
+    def test_antigravity_waits_until_fully_idle(self):
+        # Stop as agy 1.6.4 sends it while background commands run, and once they are done.
+        start = {'invocationNum': 0}
+        busy, idle = ({'fullyIdle': value, 'terminationReason': 'NO_TOOL_CALL', 'error': ''} for value in (False, True))
+        def run(*middle):
+            return self.timeline('antigravity', (0, 'turn-start', start), (49, 'turn-end', busy), *middle,
+                                 (200, 'turn-start', start), (203, 'turn-end', idle))
+        total = 'after 3m in total'
+        self.assertEqual(run(), [None, total])
+        self.assertEqual(run((100, 'turn-start', start), (140, 'turn-end', busy)), [None, None, total])
+        # An error alerts, timed from the run's start, and leaves that start for the end.
+        failed = {**busy, 'terminationReason': 'ERROR', 'error': 'quota'}
+        self.assertEqual(run((100, 'turn-start', start), (103, 'turn-end', failed)), [None, 'quota', total])
+        # So does one that ends the first turn, reported or too short to be.
+        for at, stop, text in ((49, failed, 'quota'), (10, failed, None), (49, {**failed, 'terminationReason': 'USER_CANCELED'}, None)):
+            self.assertEqual(self.timeline('antigravity', (0, 'turn-start', start), (at, 'turn-end', stop),
+                                           (200, 'turn-start', start), (203, 'turn-end', idle)), [text, total])
+        cancelled = {**busy, 'terminationReason': 'USER_CANCELED'}
+        self.assertEqual(run((100, 'turn-start', start), (140, 'turn-end', cancelled)), [None, None, total])
+        # A cancel with nothing left ends the run. An agy that sends no fullyIdle reports each turn.
+        self.assertEqual(self.timeline('antigravity', (0, 'turn-start', start), (49, 'turn-end', busy),
+                                       (100, 'turn-end', {**cancelled, 'fullyIdle': True})), [None, None])
+        self.assertEqual(self.timeline('antigravity', (0, 'turn-start', start), (49, 'turn-end', {})), ['after 49s'])
+
+    def test_antigravity_subagent_loop_is_not_the_run(self):
+        # A subagent has a conversation of its own under the root's (seen live, agy 1.6.4).
+        def loop(conversation):
+            ids = {'conversationId': conversation, 'rootConversationId': 'root'}
+            return ((0, 'turn-start', {**ids, 'invocationNum': 0}), (149, 'turn-end', {**ids, 'fullyIdle': True}))
+        self.assertEqual(self.timeline('antigravity', *loop('child')), [None])
+        self.assertEqual(self.timeline('antigravity', *loop('root')), ['after 2m'])
+        reply = self.hook('antigravity', 'question', {'conversationId': 'child', 'rootConversationId': 'root', 'toolCall': {
+            'name': 'ask_question', 'args': {'question': 'Which one?'}}})
+        self.assertEqual(json.loads(reply.stdout), {'decision': 'allow'})
+        self.assertEqual([self.option(argv, '--content') for argv in self.sent()], ['Which one?'])
+
     def test_claude_prompt_during_background_work_keeps_original_start(self):
         start = {'session_id': 'c1'}
         waiting = {**start, 'background_tasks': [{'id': 'a1'}]}
@@ -1396,6 +1504,9 @@ class Delivery(unittest.TestCase):
                 self.assertEqual(self.run_hook('notice', home, backend=backend), 'True')
             self.assertEqual(self.run_hook('turn-start', home, tool='cursor'), 'False')
             self.assertEqual(self.run_hook('turn-end', home, tool='cursor'), 'False')  # Short.
+            for payload in ({'fullyIdle': False}, {'fullyIdle': True, 'rootConversationId': 'root'}):  # Quiet stops.
+                stdin = json.dumps({'conversationId': 'c', **payload})
+                self.assertEqual(self.run_hook('turn-end', home, stdin, tool='antigravity'), 'False')
 
     def test_isolated_startup_from_symlink_and_another_cwd(self):
         with tempfile.TemporaryDirectory() as directory:
